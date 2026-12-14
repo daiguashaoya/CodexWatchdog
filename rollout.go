@@ -63,19 +63,37 @@ func rolloutError(raw json.RawMessage) string {
 		return strings.TrimSpace(msg)
 	}
 	var failure struct {
-		Message string `json:"message"`
-		Code    string `json:"code"`
+		Message string          `json:"message"`
+		Code    string          `json:"code"`
+		RawInfo json.RawMessage `json:"codex_error_info"`
 		Info    struct {
 			Connection struct {
 				Status json.Number `json:"http_status_code"`
 			} `json:"http_connection_failed"`
-		} `json:"codex_error_info"`
+		} `json:"-"`
 	}
 	// codex_error_info may also be a plain enum. Preserve message in both cases.
 	_ = json.Unmarshal(raw, &failure)
+	if len(failure.RawInfo) > 0 && !bytes.Equal(failure.RawInfo, []byte("null")) {
+		_ = json.Unmarshal(failure.RawInfo, &failure.Info)
+	}
 	msg = strings.TrimSpace(failure.Message + " " + failure.Code)
 	if code := failure.Info.Connection.Status.String(); code != "" {
 		msg = strings.TrimSpace(msg + " HTTP " + code)
+	}
+	if msg == "" && len(failure.RawInfo) > 0 && !bytes.Equal(failure.RawInfo, []byte("null")) {
+		var kind string
+		if json.Unmarshal(failure.RawInfo, &kind) == nil {
+			msg = strings.TrimSpace(kind)
+		} else {
+			var obj map[string]json.RawMessage
+			if json.Unmarshal(failure.RawInfo, &obj) == nil {
+				for k := range obj {
+					msg = strings.TrimSpace(k)
+					break
+				}
+			}
+		}
 	}
 	return msg
 }

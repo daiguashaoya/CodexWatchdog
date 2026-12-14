@@ -174,4 +174,7 @@ func TestRolloutErrorEnum(t *testing.T) {
 	if rolloutError(json.RawMessage(`{"message":"Maximum of 100 turns exceeded","codex_error_info":"other"}`)) != "Maximum of 100 turns exceeded" {
 		t.Fatal("dropped error.message for enum-valued codex_error_info")
 	}
+	if rolloutError(json.RawMessage(`{"message":"","codex_error_info":"contextWindowExceeded"}`)) != "contextWindowExceeded" {
+		t.Fatal("failed to fall back to enum-valued codex_error_info when message is empty")
+	}
 }

@@ -101,12 +101,15 @@ class Provider(http.server.BaseHTTPRequestHandler):
             case.received.set()
         if mode == "hold":
             case.release.wait(35)
-        if mode in ("503", "100", "400"):
+        if mode in ("503", "100", "401", "prev_id", "ctx_limit"):
             message = {"503": "Upstream request failed",
                        "100": "Maximum of 100 turns exceeded. Please compact and try again.",
-                       "400": "Invalid request: unsupported input parameter"}[mode]
-            fault = "server_error" if mode == "503" else "invalid_request_error"
-            self.reply(503 if mode == "503" else 400, encode({"error": {"message": message, "type": fault}}))
+                       "401": "Invalid API key: unauthorized",
+                       "prev_id": "previous_response_id is not supported for this model; please send the full conversation history.",
+                       "ctx_limit": "context_length_exceeded: Your input exceeds the context window of this model."}[mode]
+            fault = {"503": "server_error", "401": "authentication_error"}.get(mode, "invalid_request_error")
+            code = {"503": 503, "401": 401}.get(mode, 400)
+            self.reply(code, encode({"error": {"message": message, "type": fault}}))
             return
         rid = "resp_" + uuid.uuid4().hex
         mid = "msg_" + uuid.uuid4().hex
@@ -284,15 +287,15 @@ def verify(case):
     starts = [p["turn"]["id"] for method, p in case.events if method == "turn/started"]
     check(starts == [t["id"] for t in case.completed], f"{case.name}: unexpected additional turn")
     continuations = [i for i, req in enumerate(case.calls) if req.continuation]
-    expected = {"upstream": [1], "stream": [1], "limit": [2], "persistent": [1, 2, 3],
-                "repeat-limit": [2, 4, 6], "approval-retry": [2]}.get(case.name, [])
+    expected = {"upstream": [1], "stream": [1], "limit": [2], "context-limit": [2], "prev-id-400": [1],
+                "persistent": [1, 2, 3], "repeat-limit": [2, 4, 6], "approval-retry": [2]}.get(case.name, [])
     check(continuations == expected, f"{case.name}: unexpected continuation(s) {continuations}")
     if case.name == "takeover":
         check(starts[1] == case.manual_turn, "Watchdog replaced the user's follow-up")
     if case.name in ("approval", "approval-retry"):
         check(case.approval_id is None and any(m == "item/completed" and p["item"]["type"] == "commandExecution"
               and p["item"]["status"] == "completed" for m, p in case.events), "Approval was not auto-accepted by Watchdog")
-    if case.name in ("limit", "repeat-limit"):
+    if case.name in ("limit", "context-limit", "repeat-limit"):
         for index in continuations:
             failed, compact, resumed = starts[index-2:index+1]
             check(case.position("turn/completed", failed)
@@ -320,12 +323,14 @@ def run(exe, codex):
     cases = [
         Case("upstream", ["503", "ok"], [failed, done]),
         Case("limit", ["100", "compact", "ok"], [failed, done, done]),
+        Case("context-limit", ["ctx_limit", "compact", "ok"], [failed, done, done]),
+        Case("prev-id-400", ["prev_id", "ok"], [failed, done]),
         Case("stream", ["stream", "ok"], [failed, done]),
         Case("persistent", ["503"], [failed] * 4),
-        Case("failed-compact", ["100", "400"], [failed, failed]),
+        Case("failed-compact", ["100", "401"], [failed, failed]),
         Case("compact-503", ["100", "503"], [failed] * 4),
         Case("repeat-limit", ["100", "compact"] * 3 + ["100"], [failed, done] * 3 + [failed]),
-        Case("ordinary-400", ["400"], [failed]),
+        Case("auth-401", ["401"], [failed]),
         Case("normal", ["ok"], [done]),
         Case("stopped", ["hold"], ["interrupted"]),
         Case("takeover", ["503", "ok"], [failed, done]),

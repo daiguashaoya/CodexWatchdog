@@ -10,23 +10,37 @@ func TestRecoveryClassification(t *testing.T) {
 		message, info string
 		want          action
 	}{
+		// Upstream errors, stream drops, and non-blacklisted 400s default to retry.
 		{"stream disconnected before completion: An error occurred while processing the request.", "", retry},
 		{"", `{"responseStreamDisconnected":{"httpStatusCode":null}}`, retry},
 		{"HTTP 503", "", retry},
+		{"此模型不支持 previous_response_id，请每次发送完整对话历史（store=false）。previous_response_id is not supported for this model; please send the full conversation history.", `"badRequest"`, retry},
+		{"HTTP 400: Invalid request: unsupported input parameter", `"badRequest"`, retry},
+		{"unknown upstream error", "", retry},
+		{"The maximum number of turns is 1000", "", retry},
+		// Turn limits and context/token window overflow trigger compact.
 		{"Maximum of 100 turns exceeded", `"badRequest"`, compact},
 		{"The maximum number of turns is 100. Please compact.", `"badRequest"`, compact},
 		{"The maximum number of turns (100) has been reached", "", compact},
 		{"已超过 100 轮对话上限", "", compact},
 		{"当前会话模型已回复 100 轮，达到上限。Codex 请输入 /compact 压缩上下文后继续", `"badRequest"`, compact},
+		{"Maximum context length is 100 tokens", "", compact},
+		{"", `"contextWindowExceeded"`, compact},
+		{"Your input exceeds the context window of this model", `"badRequest"`, compact},
+		{"HTTP 413 Payload Too Large", "", compact},
+		{"上下文过长，请压缩上下文后重试", "", compact},
+		// Blacklisted errors must never auto-retry or auto-compact.
+		{"", "", nothing},
 		{"HTTP 401: maximum of 100 turns exceeded", "", nothing},
+		{"HTTP 402 Payment Required", "", nothing},
 		{"HTTP 403: upstream request failed", "", nothing},
 		{"HTTP 503: canceled by user", "", nothing},
 		{"HTTP 429: insufficient_quota", "", nothing},
+		{"账号余额不足，请充值", "", nothing},
 		{"stream disconnected", `"misalignmentPolicyViolation"`, nothing},
-		{"Maximum context length is 100 tokens", "", nothing},
-		{"The maximum number of turns is 1000", "", nothing},
-		{"The request contains 100 turns", "", nothing},
-		{"unknown error", "", nothing},
+		{"Your request was rejected by our content policy", "", nothing},
+		{"model_not_found: gpt-99", "", nothing},
+		{"sandbox failure", `"sandboxError"`, nothing},
 	} {
 		if got := classify(&failure{Message: tc.message, CodexErrorInfo: json.RawMessage(tc.info)}); got != tc.want {
 			t.Errorf("%q / %s: got %q, want %q", tc.message, tc.info, got, tc.want)

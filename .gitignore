@@ -1,4 +1,4 @@
-CodexWatchdog.old.exe
+CodexWatchdog.old*.exe
 *.tmp
 __pycache__/
 *.pyc

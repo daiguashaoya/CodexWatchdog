@@ -1,6 +1,9 @@
 // Adapted from sybxxx/codex-auto-retry scripts/source/classifier.go (MIT).
-// Only terminal errors qualify. Unknown errors, credentials and empty success
-// responses are intentionally excluded from the upstream retry policy.
+// Blacklist-first recovery policy:
+//   1. Never auto-recover user cancellations, auth/401/403, quota/billing/402,
+//      policy/safety blocks, sandbox errors, or missing-model errors.
+//   2. Auto-compact (then continue) on 100-turn limits or context/token window overflow.
+//   3. Auto-continue ("继续") on all other upstream errors, stream drops, or 4xx/5xx failures.
 package main
 
 import (
@@ -26,7 +29,7 @@ type failure struct {
 }
 
 var statusPattern = regexp.MustCompile(`(?i)(?:status(?: code)?|http|unexpected status)[^0-9]{0,12}([1-5][0-9]{2})`)
-var turnLimit = regexp.MustCompile(`(?i)(?:\b(?:max(?:imum)?|limit|exceed(?:ed|s)?|reach(?:ed)?|more than|up to|at most|only supports?|cannot exceed|no more than)\b.{0,65}\b100[\s_-]*(?:conversation[\s_-]*)?turns?\b|\b100[\s_-]*turns?\b.{0,60}(?:limit|maximum|allowed|exceed|reach|compact|上限|限制)|\bturns?\b.{0,40}(?:max(?:imum)?|limit|exceed|greater than|at most|more than|up to|<=).{0,30}\b100\b|(?:超过|达到|上限|限制|最多).{0,22}100\s*(?:轮|回合|turns?)|100\s*(?:轮|回合).{0,18}(?:上限|限制|压缩)|\b(?:max_turns_exceeded|turn_limit_exceeded|too_many_turns)\b)`)
+var turnLimit = regexp.MustCompile(`(?i)(?:\b(?:max(?:imum)?|limit|exceed(?:ed|s)?|reach(?:ed)?|more than|up to|at most|only supports?|cannot exceed|no more than)\b.{0,65}\b100[\s_-]*(?:conversation[\s_-]*)?turns?\b|\b100[\s_-]*turns?\b.{0,60}(?:limit|maximum|allowed|exceed|reach|compact|上限|限制)|\bturns?\b.{0,40}(?:max(?:imum)?|limit|exceed|greater than|at most|more than|up to|<=).{0,30}\b100\b|(?:超过|达到|上限|限制|最多).{0,22}100\s*(?:轮|回合|turns?)|100\s*(?:轮|回合).{0,18}(?:上限|限制|压缩)|\b(?:max_turns_exceeded|turn_limit_exceeded|too_many_turns|too many turns)\b|对话轮[数次].{0,12}(?:上限|限制|超限)|轮[数次]已达上限)`)
 
 // Some providers put the limit after the noun, e.g. "maximum number of
 // conversation turns (100)". Keep the number adjacent to the limit clause.
@@ -51,42 +54,54 @@ func classify(f *failure) action {
 			}
 		}
 	}
-	if containsAny(text, "cancelled", "canceled", "by user", "user interrupt", "user abort", "user stop", "turn aborted", "用户停止", "用户取消", "用户中断", "permission denied", "approval required", "policy violation", "access denied", "unauthorized", "forbidden", "invalid api key", "incorrect api key", "insufficient_quota", "quota exceeded", "billing", "content policy", "authentication required") || status == 401 || status == 403 {
+	if text == "" && info == "" && status == 0 {
 		return nothing
+	}
+	if isBlacklisted(text, info, status) {
+		return nothing
+	}
+	if needsCompact(text, info, status) {
+		return compact
+	}
+	return retry
+}
+
+func isBlacklisted(text, info string, status int) bool {
+	if status == 401 || status == 402 || status == 403 {
+		return true
 	}
 	switch info {
 	case "unauthorized", "sandboxError", "modelNotFound", "usageLimitExceeded", "sessionBudgetExceeded", "apiKeySpendLimitExceeded", "projectSpendLimitExceeded", "organizationSpendLimitExceeded", "policyCapacityUnavailable", "cyberPolicy", "bioPolicy", "misalignmentPolicyViolation", "inferenceHookDenied", "tooManyDenials":
-		return nothing
+		return true
+	}
+	return containsAny(text,
+		"cancelled", "canceled", "by user", "user interrupt", "user abort", "user stop", "turn aborted",
+		"aborted by", "interrupted by", "用户停止", "用户取消", "用户中断", "手动停止", "手动取消",
+		"unauthorized", "forbidden", "invalid api key", "incorrect api key", "invalid_api_key",
+		"api key not found", "api key expired", "authentication required", "authentication failed",
+		"invalid token", "token expired", "access denied", "permission denied", "approval required",
+		"鉴权失败", "认证失败", "无权限", "访问被拒绝",
+		"insufficient_quota", "quota exceeded", "billing", "credit balance", "insufficient balance",
+		"out of credits", "payment required", "spend limit", "budget exceeded", "余额不足", "额度已用完", "配额已用完", "欠费",
+		"policy violation", "content policy", "content_policy", "content_filter", "safety policy", "safety system",
+		"moderation", "model not found", "unknown model", "model_not_found", "模型不存在")
+}
+
+func needsCompact(text, info string, status int) bool {
+	if info == "contextWindowExceeded" || status == 413 {
+		return true
 	}
 	normalized := strings.Join(strings.Fields(text), " ")
 	if turnLimit.MatchString(normalized) || maxTurns.MatchString(normalized) {
-		return compact
+		return true
 	}
-	if isCCSwitchUpstreamFailure(strings.ToLower(f.Message)) {
-		return retry
-	}
-	if containsAny(text, "context length", "maximum context", "prompt is too long", "input is too long", "invalid_request", "invalid request", "invalid payload", "malformed", "schema error", "model not found", "unknown model", "does not exist", "unsupported parameter") {
-		return nothing
-	}
-	switch {
-	case status == 408 || status == 425 || status == 429 || status >= 500 && status <= 599:
-		return retry
-	case status >= 400 && status <= 499 || info == "badRequest" || info == "contextWindowExceeded":
-		return nothing
-	}
-	switch info {
-	case "responseStreamConnectionFailed", "responseStreamDisconnected", "httpConnectionFailed", "responseTooManyFailedAttempts", "rateLimitExceeded", "serverOverloaded", "flexUnavailable", "internalServerError":
-		return retry
-	}
-	if containsAny(text,
-		"connection reset", "connection refused", "connection closed", "connection error",
-		"failed to connect", "could not connect", "network error", "network is unreachable", "dns error", "name resolution", "timed out", "timeout", "deadline exceeded",
-		"error sending request", "upstream request failed", "transport error", "broken pipe",
-		"stream disconnected", "stream closed", "stream ended", "stream interrupted", "incomplete stream", "stream terminated", "stream error", "tls handshake", "service unavailable", "bad gateway", "gateway timeout",
-		"rate limit exceeded", "too many requests", "server is overloaded", "上游请求失败", "流式请求中断", "连接超时", "连接重置") {
-		return retry
-	}
-	return nothing
+	return containsAny(normalized,
+		"context_length_exceeded", "context window", "context length", "maximum context",
+		"max_tokens_exceeded", "prompt is too long", "input is too long", "request too large",
+		"payload too large", "message is too long", "conversation is too long",
+		"exceeds the context", "exceeded the context", "too many tokens", "token limit", "tokens exceed",
+		"上下文过长", "上下文长度", "上下文窗口", "超出上下文", "超过上下文", "超出最大长度",
+		"输入过长", "token 超限", "token 超过", "请压缩上下文", "请输入 /compact")
 }
 
 func containsAny(text string, candidates ...string) bool {
@@ -105,89 +120,4 @@ func extractStatus(text string) int {
 	}
 	status, _ := strconv.Atoi(match[1])
 	return status
-}
-
-// isCCSwitchUpstreamFailure accepts only the known CC Switch wrapper for a
-// recoverable upstream request failure. Other 400 responses must continue to
-// follow the permanent-error policy.
-func isCCSwitchUpstreamFailure(text string) bool {
-	var value any
-	if err := json.Unmarshal([]byte(strings.TrimSpace(text)), &value); err != nil {
-		return false
-	}
-	return matchesCCSwitchUpstreamFailure(value, 0)
-}
-
-func matchesCCSwitchUpstreamFailure(value any, depth int) bool {
-	if depth > 4 {
-		return false
-	}
-	switch typed := value.(type) {
-	case map[string]any:
-		code, codeOK := jsonStringField(typed, "code")
-		status, statusOK := jsonStatusField(typed, "upstream_status")
-		message := strings.ToLower(jsonStringFieldValue(typed, "message"))
-		cause := strings.ToLower(jsonStringFieldValue(typed, "cause"))
-		if codeOK && strings.EqualFold(strings.TrimSpace(code), "cc_switch_upstream_error") &&
-			statusOK && status == 400 &&
-			(strings.Contains(message, "upstream request failed") || strings.Contains(cause, "upstream request failed")) {
-			return true
-		}
-		for _, child := range typed {
-			if matchesCCSwitchUpstreamFailure(child, depth+1) {
-				return true
-			}
-		}
-	case []any:
-		for _, child := range typed {
-			if matchesCCSwitchUpstreamFailure(child, depth+1) {
-				return true
-			}
-		}
-	case string:
-		var nested any
-		if json.Unmarshal([]byte(strings.TrimSpace(typed)), &nested) == nil {
-			return matchesCCSwitchUpstreamFailure(nested, depth+1)
-		}
-	}
-	return false
-}
-
-func jsonStringField(value map[string]any, field string) (string, bool) {
-	for key, raw := range value {
-		if !strings.EqualFold(key, field) {
-			continue
-		}
-		text, ok := raw.(string)
-		return text, ok
-	}
-	return "", false
-}
-
-func jsonStringFieldValue(value map[string]any, field string) string {
-	text, _ := jsonStringField(value, field)
-	return text
-}
-
-func jsonStatusField(value map[string]any, field string) (int, bool) {
-	for key, raw := range value {
-		if !strings.EqualFold(key, field) {
-			continue
-		}
-		switch typed := raw.(type) {
-		case float64:
-			return int(typed), typed == float64(int(typed))
-		case json.Number:
-			status, err := strconv.Atoi(string(typed))
-			return status, err == nil
-		case string:
-			statusText := strings.TrimSpace(strings.TrimPrefix(strings.ToLower(typed), "http"))
-			statusText = strings.TrimSpace(statusText)
-			status, err := strconv.Atoi(statusText)
-			return status, err == nil
-		default:
-			return 0, false
-		}
-	}
-	return 0, false
 }
