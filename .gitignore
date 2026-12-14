@@ -1,0 +1,5 @@
+CodexWatchdog.old.exe
+*.tmp
+__pycache__/
+*.pyc
+tests/wdlab-*/

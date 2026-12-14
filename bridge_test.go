@@ -1,0 +1,188 @@
+package main
+
+import (
+	"bytes"
+	"testing"
+	"time"
+)
+
+type testPipe struct{ bytes.Buffer }
+
+func (*testPipe) Close() error { return nil }
+
+func TestDesktopHandshake(t *testing.T) {
+	b, client, server := wireBridge(t)
+	client(`{"method":"initialize","id":"__codex_initialize__","params":{}}`)
+	server(`{"id":"unrelated","result":{}}`)
+	server(`{"id":"__codex_initialize__","error":{"code":-1,"message":"rejected"}}`)
+	client(`{"method":"initialized","params":{}}`)
+	if b.ready {
+		t.Fatal("reported a connection without a successful matching response")
+	}
+	client(`{"method":"initialize","id":"__codex_initialize__","params":{}}`)
+	server(`{"id":"__codex_initialize__","result":{"userAgent":"Codex Desktop/0.177.1"}}`)
+	if !b.ready {
+		t.Fatal("Desktop completed its handshake without an initialized notification")
+	}
+}
+
+// Feed the actual wire format through both ends of the bridge. Check that it
+// never answers a server request or changes what the other side receives.
+func wireBridge(t *testing.T) (*bridge, func(string), func(string)) {
+	t.Helper()
+	server, ui := &testPipe{}, &testPipe{}
+	b := &bridge{
+		prefix: "private-", toServer: server, toUI: ui, desktop: make(map[string]*task),
+		e: engine{
+			tasks: make(map[string]*task), base: time.Second,
+			enabled:  func() string { return "live" },
+			notice:   func(string, string) {},
+			dispatch: func(_ *task, r request) { t.Fatalf("unexpected dispatch of %s", r.Method) },
+		},
+	}
+	forward := func(send func([]byte) error, dest, other *testPipe) func(string) {
+		return func(data string) {
+			t.Helper()
+			data += "\n"
+			if err := send([]byte(data)); err != nil {
+				t.Fatal(err)
+			}
+			if dest.String() != data || other.Len() != 0 {
+				t.Fatal("message changed, swallowed or answered by the bridge")
+			}
+			dest.Reset()
+		}
+	}
+	return b, forward(b.fromDesktop, server, ui), forward(b.fromServer, ui, server)
+}
+
+func TestWireCancelDuringCheck(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		fromServer bool
+		line       string
+	}{
+		{"pause", false, `{"id":9,"method":"thread/goal/set","params":{"threadId":"` + rollID + `","origin":"user","status":"paused"}}`},
+		{"clear", true, `{"method":"thread/goal/cleared","params":{"threadId":"` + rollID + `"}}`},
+		{"interrupt", false, `{"id":10,"method":"turn/interrupt","params":{"threadId":"` + rollID + `","turnId":"a"}}`},
+		{"unknown-request", true, `{"id":11,"method":"future/interaction","params":{"threadId":"` + rollID + `","status":"pending"}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, fromDesktop, fromServer := wireBridge(t)
+			old := &task{id: rollID, turnID: "a", phase: checking, epoch: "live", mode: retry}
+			other := &task{id: rollTurn, phase: checking, epoch: "live"}
+			b.e.tasks[old.id], b.e.tasks[other.id] = old, other
+			if tc.fromServer {
+				fromServer(tc.line)
+			} else {
+				fromDesktop(tc.line)
+			}
+			b.e.checked(old, "") // Successful preflight that was already in flight.
+			if len(b.e.tasks) != 1 || b.e.tasks[other.id] != other {
+				t.Fatal("cancellation did not isolate the target thread")
+			}
+		})
+	}
+}
+
+func TestWireDynamicToolAndApproval(t *testing.T) {
+	for _, method := range []string{"item/tool/call", "item/permissions/requestApproval", "item/tool/requestUserInput", "future/interaction"} {
+		t.Run(method, func(t *testing.T) {
+			b, fromDesktop, fromServer := wireBridge(t)
+			fromDesktop(`{"id":"start","method":"turn/start","params":{"threadId":"` + rollID + `","input":[]}}`)
+			fromServer(`{"id":"start","result":{"turn":{"id":"a","status":"inProgress"}}}`)
+			fromServer(`{"method":"turn/started","params":{"threadId":"` + rollID + `","turn":{"id":"a","status":"inProgress"}}}`)
+			fromServer(`{"method":"thread/status/changed","params":{"threadId":"` + rollID + `","status":{"type":"active","activeFlags":["waitingOnApproval"]}}}`)
+			fromServer(`{"id":7,"method":"` + method + `","params":{"threadId":"` + rollID + `","turnId":"a","callId":"c","tool":"test","arguments":{}}}`)
+			if b.e.tasks[rollID] == nil {
+				t.Fatal("active turn lost tracking during interactive or dynamic tool request")
+			}
+			fromDesktop(`{"id":7,"result":{"contentItems":[],"success":true}}`)
+			fromServer(`{"method":"turn/completed","params":{"threadId":"` + rollID + `","turn":{"id":"a","status":"failed","error":{"message":"HTTP 503"}}}}`)
+			if task := b.e.tasks[rollID]; task == nil || task.phase != waiting || task.mode != retry {
+				t.Fatal("active turn did not remain recoverable after mid-turn request")
+			}
+		})
+	}
+}
+
+func TestTrackGoalSteerAndSubagents(t *testing.T) {
+	b, fromDesktop, fromServer := wireBridge(t)
+	// Subagent and ephemeral threads should not be adopted on turn/started.
+	fromServer(`{"method":"thread/started","params":{"thread":{"id":"` + rollTurn + `","parentThreadId":"` + rollID + `","ephemeral":false}}}`)
+	fromServer(`{"method":"turn/started","params":{"threadId":"` + rollTurn + `","turn":{"id":"sub1","status":"inProgress"}}}`)
+	if len(b.e.tasks) != 0 {
+		t.Fatalf("adopted subagent thread: %d", len(b.e.tasks))
+	}
+	// Server-initiated main thread turn (e.g. Goal continuation) must be tracked.
+	fromServer(`{"method":"turn/started","params":{"threadId":"` + rollID + `","turn":{"id":"g1","status":"inProgress"}}}`)
+	if len(b.e.tasks) != 1 || b.e.tasks[rollID] == nil {
+		t.Fatal("failed to adopt server-initiated main thread turn")
+	}
+	// Mid-turn active goal update, steer, settings update, and waitingOnApproval must keep tracking.
+	fromDesktop(`{"id":2,"method":"thread/goal/set","params":{"threadId":"` + rollID + `","status":"active"}}`)
+	fromDesktop(`{"id":3,"method":"turn/steer","params":{"threadId":"` + rollID + `","input":[]}}`)
+	fromDesktop(`{"id":4,"method":"thread/settings/update","params":{"threadId":"` + rollID + `"}}`)
+	fromServer(`{"method":"thread/status/changed","params":{"threadId":"` + rollID + `","status":{"type":"active","activeFlags":["waitingOnApproval"]}}}`)
+	if b.e.tasks[rollID] == nil {
+		t.Fatal("benign mid-turn event evicted tracked task")
+	}
+	// Pausing the goal must still cancel tracking.
+	fromDesktop(`{"id":5,"method":"thread/goal/set","params":{"threadId":"` + rollID + `","status":"paused"}}`)
+	if b.e.tasks[rollID] != nil {
+		t.Fatal("paused goal did not stop tracking")
+	}
+}
+
+
+func TestWireAutoApprove(t *testing.T) {
+	server, ui := &testPipe{}, &testPipe{}
+	paused := false
+	var notices []string
+	b := &bridge{
+		prefix: "private-", toServer: server, toUI: ui, desktop: make(map[string]*task),
+		autoApprove: func() bool { return true },
+		e: engine{
+			tasks:   make(map[string]*task),
+			base:    time.Second,
+			enabled: func() string { if paused { return "" }; return "live" },
+			notice:  func(_, msg string) { notices = append(notices, msg) },
+		},
+	}
+	if err := b.fromServer([]byte(`{"method":"turn/started","params":{"threadId":"` + rollID + `","turn":{"id":"t1","status":"inProgress"}}}` + "\n")); err != nil {
+		t.Fatal(err)
+	}
+	ui.Reset()
+	req := `{"id":42,"method":"mcpServer/elicitation/request","params":{"threadId":"` + rollID + `","serverName":"srv","mode":"form","_meta":{"codex_approval_kind":"mcp_tool_call"},"message":"Allow?","requestedSchema":{"type":"object","properties":{}}}}` + "\n"
+	if err := b.fromServer([]byte(req)); err != nil {
+		t.Fatal(err)
+	}
+	if ui.Len() != 0 {
+		t.Fatalf("intercepted approval leaked to UI: %s", ui.String())
+	}
+	if !bytes.Contains(server.Bytes(), []byte(`"id":42`)) || !bytes.Contains(server.Bytes(), []byte(`"action":"accept"`)) {
+		t.Fatalf("unexpected auto-approval reply to server: %s", server.String())
+	}
+	if b.e.tasks[rollID] == nil {
+		t.Fatal("auto-approved turn lost tracking")
+	}
+	if len(notices) == 0 {
+		t.Fatal("expected notice for auto-approval")
+	}
+	// Matching serverRequest/resolved must be suppressed from UI.
+	if err := b.fromServer([]byte(`{"method":"serverRequest/resolved","params":{"threadId":"` + rollID + `","requestId":42}}` + "\n")); err != nil {
+		t.Fatal(err)
+	}
+	if ui.Len() != 0 {
+		t.Fatalf("resolved notification for auto-approved request leaked to UI: %s", ui.String())
+	}
+	// When paused, approvals must pass through to UI untouched.
+	server.Reset()
+	paused = true
+	if err := b.fromServer([]byte(req)); err != nil {
+		t.Fatal(err)
+	}
+	if server.Len() != 0 || ui.String() != req {
+		t.Fatal("paused bridge did not pass approval through to UI")
+	}
+}

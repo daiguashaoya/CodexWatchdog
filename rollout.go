@@ -1,0 +1,362 @@
+// Adapted from sybxxx/codex-auto-retry scripts/source/{scanner,events}.go,
+// commit 867da682d1863c4d4eb142aab3078aca4df8e0f3. MIT, see LICENSE.
+// Copyright (c) 2026 sybxxx (TQY Local Tools)
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
+)
+
+// The optional second UUID identifies the initial turn, not the thread.
+const rolloutUUID = `[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}`
+
+var rolloutName = regexp.MustCompile(`(?i)(` + rolloutUUID + `)(?:_` + rolloutUUID + `)?\.jsonl$`)
+
+func threadIDFromPath(path string) string {
+	match := rolloutName.FindStringSubmatch(filepath.Base(path))
+	if len(match) != 2 {
+		return ""
+	}
+	return strings.ToLower(match[1])
+}
+
+// ErrorText is for local classification only. Never log it or the JSONL row.
+type RolloutEvent struct {
+	ThreadID, TurnID, Kind, ErrorText string
+	Time                              time.Time
+}
+
+type rolloutRow struct {
+	Timestamp string `json:"timestamp"`
+	Type      string `json:"type"`
+	Payload   struct {
+		Type        string          `json:"type"`
+		TurnID      string          `json:"turn_id"`
+		ThreadID    string          `json:"thread_id"`
+		ThreadCamel string          `json:"threadId"`
+		Error       json.RawMessage `json:"error"`
+		Status      json.RawMessage `json:"status"`
+		Item        struct {
+			Type string `json:"type"`
+		} `json:"item"`
+		Goal struct {
+			Status string `json:"status"`
+		} `json:"goal"`
+	} `json:"payload"`
+}
+
+func rolloutError(raw json.RawMessage) string {
+	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
+		return ""
+	}
+	var msg string
+	if json.Unmarshal(raw, &msg) == nil {
+		return strings.TrimSpace(msg)
+	}
+	var failure struct {
+		Message string `json:"message"`
+		Code    string `json:"code"`
+		Info    struct {
+			Connection struct {
+				Status json.Number `json:"http_status_code"`
+			} `json:"http_connection_failed"`
+		} `json:"codex_error_info"`
+	}
+	// codex_error_info may also be a plain enum. Preserve message in both cases.
+	_ = json.Unmarshal(raw, &failure)
+	msg = strings.TrimSpace(failure.Message + " " + failure.Code)
+	if code := failure.Info.Connection.Status.String(); code != "" {
+		msg = strings.TrimSpace(msg + " HTTP " + code)
+	}
+	return msg
+}
+
+// Only the first record is needed to verify ownership. Ignore text, runtime
+// settings, tool output and credentials. A subagent's source is an object.
+func rolloutIdentity(file *os.File, thread string, desktopOnly bool) bool {
+	var meta struct {
+		Type    string `json:"type"`
+		Payload struct {
+			ID         string `json:"id"`
+			Originator string `json:"originator"`
+			Source     string `json:"source"`
+			Parent     string `json:"parent_thread_id"`
+		} `json:"payload"`
+	}
+	reader := bufio.NewReaderSize(io.NewSectionReader(file, 0, 4<<20), 32<<10)
+	line, err := reader.ReadBytes('\n')
+	if err != nil || json.Unmarshal(line, &meta) != nil || meta.Type != "session_meta" ||
+		meta.Payload.ID != thread || meta.Payload.Parent != "" {
+		return false
+	}
+	// Desktop 26.1209 uses the same "vscode" source string as the extension.
+	// Live bridge ownership is checked by the caller, independently of originator.
+	if meta.Payload.Source == "" || meta.Payload.Originator == "" {
+		return false
+	}
+	return !desktopOnly || (strings.EqualFold(meta.Payload.Originator, "Codex Desktop") &&
+		(meta.Payload.Source == "vscode" || meta.Payload.Source == "appServer" || meta.Payload.Source == "app_server"))
+}
+
+// Read only complete rows, never a partially flushed terminal event. A large
+// compacted record may exceed the tail bound. Its small, authoritative
+// item_completed event follows it and carries both the thread and turn IDs.
+const rolloutTail = 2 << 20
+
+func rolloutSlice(file *os.File, offset, size int64) ([]byte, int64, bool) {
+	start := max(offset, size-rolloutTail)
+	if start < 0 || size <= start {
+		return nil, offset, false
+	}
+	buf := make([]byte, size-start)
+	if _, err := file.ReadAt(buf, start); err != nil {
+		return nil, offset, false
+	}
+	end := bytes.LastIndexByte(buf, '\n') + 1
+	buf = buf[:end]
+	if start > offset {
+		_, buf, _ = bytes.Cut(buf, []byte{'\n'})
+	}
+	return buf, start + int64(end), int64(end) == size-start
+}
+
+// A failure is actionable only when it remains the latest terminal event.
+// This is a veto, never a source of commands. The server's runtime status,
+// turn ID and ownership are independently checked before each write.
+func verifyRollout(path, threadID, turnID string, compacted bool) bool {
+	if threadID == "" || turnID == "" || threadIDFromPath(path) != threadID ||
+		!filepath.IsAbs(path) || strings.EqualFold(filepath.Base(filepath.Dir(path)), "archived_sessions") {
+		return false
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer file.Close()
+	before, err := file.Stat()
+	if err != nil || !before.Mode().IsRegular() || !rolloutIdentity(file, threadID, false) {
+		return false
+	}
+	buf, _, whole := rolloutSlice(file, 0, before.Size())
+	if !whole || !rolloutMatches(buf, before.Size() > rolloutTail, threadID, turnID, compacted) {
+		return false
+	}
+	after, err := os.Stat(path)
+	return err == nil && os.SameFile(before, after) && before.Size() == after.Size() && before.ModTime().Equal(after.ModTime())
+}
+
+// Locate the newest turn without decoding earlier runs as current events.
+// A fork can contain another thread's history. Long individual turns and
+// compactions may push their own task_started beyond the bounded tail.
+func rolloutMatches(buf []byte, truncated bool, threadID, turnID string, compacted bool) bool {
+	found := false
+	for end := len(buf); end > 0; {
+		start := bytes.LastIndexByte(buf[:end-1], '\n') + 1
+		line := buf[start:end]
+		end = start
+		if !bytes.Contains(line, []byte(`"task_started"`)) {
+			continue
+		}
+		var row rolloutRow
+		if json.Unmarshal(line, &row) == nil && row.Type == "event_msg" && row.Payload.Type == "task_started" {
+			if row.Payload.TurnID != turnID {
+				return false
+			}
+			buf, found = buf[start:], true
+			break
+		}
+	}
+	if !found && !truncated {
+		return false
+	}
+	var proof, matched bool
+	for len(buf) > 0 {
+		var line []byte
+		line, buf, _ = bytes.Cut(buf, []byte{'\n'})
+		// Different event types may reuse "status", "thread_id", "item"
+		// and "goal" with unrelated schemas. Decode only lifecycle records.
+		var kind struct {
+			Type    string `json:"type"`
+			Payload struct {
+				Type string `json:"type"`
+			} `json:"payload"`
+		}
+		if json.Unmarshal(line, &kind) != nil {
+			return false
+		}
+		if kind.Type != "event_msg" {
+			if matched {
+				return false
+			}
+			continue
+		}
+		switch kind.Payload.Type {
+		case "task_started", "task_complete", "turn_aborted", "thread_rolled_back",
+			"thread_goal_updated", "user_message", "item_completed":
+		case "token_count", "thread_settings_applied", "raw_response_completed":
+			if !matched {
+				continue
+			}
+		default:
+			if matched {
+				return false
+			}
+			continue
+		}
+		var row rolloutRow
+		if json.Unmarshal(line, &row) != nil {
+			return false
+		}
+		p := row.Payload
+		if (p.ThreadID != "" && p.ThreadID != threadID) || (p.ThreadCamel != "" && p.ThreadCamel != threadID) {
+			if p.Type == "task_started" || p.Type == "task_complete" || matched {
+				return false
+			}
+			continue
+		}
+		// Unexpected activity after the candidate terminal event is a veto,
+		// including a user request, abort, rollback or a new in-flight turn.
+		if matched {
+			if (p.Type == "token_count" || p.Type == "thread_settings_applied" ||
+				p.Type == "raw_response_completed") && (p.TurnID == "" || p.TurnID == turnID) {
+				continue
+			}
+			return false
+		}
+		switch p.Type {
+		case "task_started":
+			if p.TurnID != turnID {
+				return false
+			}
+		case "turn_aborted", "thread_rolled_back":
+			return false
+		case "thread_goal_updated":
+			if p.Goal.Status != "active" {
+				return false
+			}
+		case "item_completed":
+			if p.Item.Type == "ContextCompaction" && p.TurnID == turnID && p.ThreadID == threadID {
+				proof = true
+			} else if p.Item.Type == "UserMessage" && (proof || p.TurnID != turnID) {
+				return false
+			}
+		case "user_message":
+			if proof || (p.TurnID != "" && p.TurnID != turnID) {
+				return false
+			}
+		case "task_complete":
+			if p.TurnID != turnID {
+				return false
+			}
+			if compacted {
+				matched = proof && (len(p.Error) == 0 || string(p.Error) == "null") && (len(p.Status) == 0 || string(p.Status) == `"completed"`)
+			} else {
+				matched = rolloutError(p.Error) != "" && (len(p.Status) == 0 || string(p.Status) == `"failed"`)
+			}
+			if !matched {
+				return false
+			}
+		}
+	}
+	return matched
+}
+
+type rolloutWatcher struct {
+	started time.Time
+	offsets map[string]int64
+}
+
+// Like the upstream scanner, baseline existing files at EOF and retain byte
+// cursors. Only read growth under sessions, never archived_sessions. A newly
+// copied old file must also pass a timestamp check to generate a notification.
+func (w *rolloutWatcher) scan(ctx context.Context, home string, emit func(RolloutEvent)) {
+	next := make(map[string]int64)
+	_ = filepath.WalkDir(filepath.Join(home, "sessions"), func(path string, entry os.DirEntry, err error) error {
+		if ctx.Err() != nil {
+			return filepath.SkipAll
+		}
+		if err != nil || !entry.Type().IsRegular() {
+			return nil
+		}
+		thread := threadIDFromPath(path)
+		if thread == "" {
+			return nil
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return nil
+		}
+		key := strings.ToLower(filepath.Clean(path))
+		offset := w.offsets[key]
+		next[key] = info.Size()
+		if w.offsets == nil || info.Size() <= offset {
+			return nil
+		}
+		file, err := os.Open(path)
+		if err != nil {
+			next[key] = offset
+			return nil
+		}
+		defer file.Close()
+		buf, end, whole := rolloutSlice(file, offset, info.Size())
+		next[key] = end
+		if !bytes.Contains(buf, []byte(`"task_complete"`)) {
+			return nil
+		}
+		if !whole {
+			// A partial row after a terminal event can still veto it. Revisit
+			// the terminal event once the next row has been fully flushed.
+			next[key] = offset
+			return nil
+		}
+		var candidate RolloutEvent
+		for len(buf) > 0 {
+			var line []byte
+			line, buf, _ = bytes.Cut(buf, []byte{'\n'})
+			if !bytes.Contains(line, []byte(`"task_complete"`)) {
+				continue
+			}
+			var row rolloutRow
+			if json.Unmarshal(line, &row) != nil || row.Type != "event_msg" || row.Payload.Type != "task_complete" {
+				continue
+			}
+			stamp, err := time.Parse(time.RFC3339Nano, row.Timestamp)
+			if err != nil || stamp.Before(w.started) || stamp.After(time.Now().Add(time.Minute)) {
+				continue
+			}
+			candidate = RolloutEvent{thread, row.Payload.TurnID, row.Payload.Type, rolloutError(row.Payload.Error), stamp}
+		}
+		if candidate.ErrorText != "" && rolloutIdentity(file, thread, true) && verifyRollout(path, thread, candidate.TurnID, false) {
+			emit(candidate)
+		}
+		return nil
+	})
+	w.offsets = next
+}
+
+func observeRollouts(ctx context.Context, home string, emit func(RolloutEvent)) {
+	if home == "" {
+		return
+	}
+	w := rolloutWatcher{started: time.Now()}
+	w.scan(ctx, home, emit)
+	ticker := time.NewTicker(4 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			w.scan(ctx, home, emit)
+		}
+	}
+}
