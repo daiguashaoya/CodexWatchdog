@@ -119,18 +119,31 @@ func TestTrackGoalSteerAndSubagents(t *testing.T) {
 	if len(b.e.tasks) != 1 || b.e.tasks[rollID] == nil {
 		t.Fatal("failed to adopt server-initiated main thread turn")
 	}
-	// Mid-turn active goal update, steer, settings update, and waitingOnApproval must keep tracking.
+	// Mid-turn active goal update, steer, settings update, inject_items, and waitingOnApproval must keep tracking.
 	fromDesktop(`{"id":2,"method":"thread/goal/set","params":{"threadId":"` + rollID + `","status":"active"}}`)
 	fromDesktop(`{"id":3,"method":"turn/steer","params":{"threadId":"` + rollID + `","input":[]}}`)
 	fromDesktop(`{"id":4,"method":"thread/settings/update","params":{"threadId":"` + rollID + `"}}`)
+	fromDesktop(`{"id":41,"method":"thread/inject_items","params":{"threadId":"` + rollID + `","items":[]}}`)
 	fromServer(`{"method":"thread/status/changed","params":{"threadId":"` + rollID + `","status":{"type":"active","activeFlags":["waitingOnApproval"]}}}`)
 	if b.e.tasks[rollID] == nil {
 		t.Fatal("benign mid-turn event evicted tracked task")
 	}
-	// Pausing the goal must still cancel tracking.
-	fromDesktop(`{"id":5,"method":"thread/goal/set","params":{"threadId":"` + rollID + `","status":"paused"}}`)
+	// Error-induced thread/goal/updated(blocked) right before turn/completed(failed) must keep tracking and schedule retry.
+	fromServer(`{"method":"thread/goal/updated","params":{"threadId":"` + rollID + `","turnId":"g1","goal":{"status":"blocked"}}}`)
+	fromServer(`{"method":"turn/completed","params":{"threadId":"` + rollID + `","turn":{"id":"g1","status":"failed","error":{"message":"unexpected status 503 Service Unavailable"}}}}`)
+	if task := b.e.tasks[rollID]; task == nil || task.phase != waiting || !task.goalBlocked {
+		t.Fatalf("error-blocked active goal did not schedule recovery: %+v", task)
+	}
+	// Desktop's automatic pause right after failure must not cancel recovery.
+	fromDesktop(`{"id":42,"method":"thread/goal/set","params":{"threadId":"` + rollID + `","origin":"automatic","status":"paused"}}`)
+	fromServer(`{"method":"thread/goal/updated","params":{"threadId":"` + rollID + `","goal":{"status":"paused"}}}`)
+	if task := b.e.tasks[rollID]; task == nil || task.phase != waiting || !task.autoPaused {
+		t.Fatalf("automatic pause cancelled pending recovery: %+v", task)
+	}
+	// Explicit user pause must still cancel tracking.
+	fromDesktop(`{"id":5,"method":"thread/goal/set","params":{"threadId":"` + rollID + `","origin":"user","status":"paused"}}`)
 	if b.e.tasks[rollID] != nil {
-		t.Fatal("paused goal did not stop tracking")
+		t.Fatal("user-paused goal did not stop tracking")
 	}
 }
 

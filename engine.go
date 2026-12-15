@@ -54,8 +54,10 @@ type task struct {
 	cause        action
 	// Only the original, acknowledged composer root establishes this cutoff.
 	// Automatic compactions and retries inherit it and never advance it.
-	composer   bool
-	composerAt int64
+	composer    bool
+	composerAt  int64
+	goalBlocked bool // active goal was automatically marked blocked by this failing turn
+	autoPaused  bool // Desktop automatically paused the active goal on system error
 }
 type request struct {
 	Method string
@@ -85,7 +87,7 @@ func (e *engine) stop(t *task, reason string) {
 		e.notice(t.id, reason)
 	}
 }
-func (e *engine) client(method, id, goalStatus string) *task {
+func (e *engine) client(method, id, goalStatus, goalOrigin string) *task {
 	if !validID.MatchString(id) {
 		return nil
 	}
@@ -98,15 +100,23 @@ func (e *engine) client(method, id, goalStatus string) *task {
 			e.tasks[id] = t
 			return t
 		}
-	case "turn/steer", "thread/settings/update":
+	case "turn/steer", "thread/settings/update", "thread/inject_items":
 		if t := e.tasks[id]; t != nil && (t.phase == waiting || t.phase == checking) {
 			e.stop(t, "")
 		}
 	case "thread/goal/set":
-		if t := e.tasks[id]; t != nil && (t.phase == waiting || t.phase == checking || (goalStatus != "" && goalStatus != "active")) {
+		t := e.tasks[id]
+		if t == nil {
+			return nil
+		}
+		if goalOrigin == "automatic" && goalStatus == "paused" {
+			t.autoPaused = true
+			return nil
+		}
+		if t.phase == waiting || t.phase == checking || (goalStatus != "" && goalStatus != "active") {
 			e.stop(t, "")
 		}
-	case "turn/interrupt", "thread/compact/start", "thread/rollback", "thread/revert", "thread/archive", "thread/delete", "thread/unsubscribe", "thread/goal/clear", "thread/inject_items", "thread/shellCommand", "review/start":
+	case "turn/interrupt", "thread/compact/start", "thread/rollback", "thread/revert", "thread/archive", "thread/delete", "thread/unsubscribe", "thread/goal/clear", "thread/shellCommand", "review/start":
 		e.stop(e.tasks[id], "")
 	}
 	return nil
@@ -216,7 +226,24 @@ func (e *engine) server(method string, p params, isRequest bool) {
 	case "thread/closed", "thread/archived", "thread/deleted", "thread/reverted", "thread/goal/cleared":
 		e.stop(t, "")
 	case "thread/goal/updated":
-		if p.Goal.Status != "active" {
+		switch p.Goal.Status {
+		case "active":
+			t.goalBlocked = false
+			t.autoPaused = false
+		case "blocked":
+			// App Server transitions an active goal to "blocked" right before
+			// emitting turn/completed(failed) on upstream errors. Keep tracking
+			// the running turn so finish() can classify and recover it.
+			if t.phase == running && (p.TurnID == "" || p.TurnID == t.turnID) {
+				t.goalBlocked = true
+			} else {
+				e.stop(t, "")
+			}
+		case "paused":
+			if !t.autoPaused {
+				e.stop(t, "")
+			}
+		default:
 			e.stop(t, "")
 		}
 	case "thread/status/changed":
@@ -348,7 +375,8 @@ func (e *engine) checked(t *task, why string) {
 		return
 	}
 	next := &task{id: t.id, mode: a, attempts: count, phase: starting, epoch: t.epoch,
-		composerAt: t.composerAt, due: time.Now().Add(45 * time.Second)}
+		composerAt: t.composerAt, goalBlocked: t.goalBlocked, autoPaused: t.autoPaused,
+		due: time.Now().Add(45 * time.Second)}
 	e.tasks[t.id] = next
 	args := map[string]any{"threadId": t.id}
 	if a == compact {
@@ -381,6 +409,12 @@ func goalVeto(raw json.RawMessage, t task) string {
 	case "active":
 		return ""
 	case "paused", "blocked":
+		if g.Status == "blocked" && t.goalBlocked {
+			return ""
+		}
+		if g.Status == "paused" && t.autoPaused {
+			return ""
+		}
 		if g.UpdatedAt > 0 && g.UpdatedAt < t.composerAt {
 			return ""
 		}
@@ -434,7 +468,13 @@ func preflight(ctx context.Context, rpc caller, home string, t task) string {
 			Status                   struct{ Type string }
 		}
 	}
-	if rpc(ctx, "thread/read", id, &r) != nil || r.Thread.ID != t.id || r.Thread.Status.Type != expected || r.Thread.ParentThreadID != "" || r.Thread.Ephemeral {
+	if rpc(ctx, "thread/read", id, &r) != nil || r.Thread.ID != t.id {
+		return "会话不在可恢复状态"
+	}
+	if r.Thread.ParentThreadID != "" || r.Thread.Ephemeral {
+		return "子代理或临时会话不自动恢复"
+	}
+	if r.Thread.Status.Type != expected {
 		return "会话不在可恢复状态"
 	}
 	path := strings.TrimPrefix(r.Thread.Path, "\\\\?\\")

@@ -149,16 +149,17 @@ func (b *bridge) fromDesktop(line []byte) error {
 		if m.Method == "initialize" && m.hasID() && !b.ready {
 			b.initializeID = string(m.ID)
 		}
-		var goalStatus string
+		var goalStatus, goalOrigin string
 		if m.Method == "thread/goal/set" {
 			var gs struct {
-				Params struct{ Status string }
+				Params struct{ Status, Origin string }
 			}
 			if json.Unmarshal(line, &gs) == nil {
 				goalStatus = gs.Params.Status
+				goalOrigin = gs.Params.Origin
 			}
 		}
-		if t := b.e.client(m.Method, m.Params.ThreadID, goalStatus); t != nil && m.hasID() {
+		if t := b.e.client(m.Method, m.Params.ThreadID, goalStatus, goalOrigin); t != nil && m.hasID() {
 			// Only a new submission from the Desktop composer can supersede a
 			// historical pause. Keep routing (including cancellation) independent
 			// of the schema of the optional turn/start fields.

@@ -288,7 +288,8 @@ def verify(case):
     check(starts == [t["id"] for t in case.completed], f"{case.name}: unexpected additional turn")
     continuations = [i for i, req in enumerate(case.calls) if req.continuation]
     expected = {"upstream": [1], "stream": [1], "limit": [2], "context-limit": [2], "prev-id-400": [1],
-                "persistent": [1, 2, 3], "repeat-limit": [2, 4, 6], "approval-retry": [2]}.get(case.name, [])
+                "goal-active": [1, 2], "persistent": [1, 2, 3], "repeat-limit": [2, 4, 6],
+                "approval-retry": [2]}.get(case.name, [])
     check(continuations == expected, f"{case.name}: unexpected continuation(s) {continuations}")
     if case.name == "takeover":
         check(starts[1] == case.manual_turn, "Watchdog replaced the user's follow-up")
@@ -325,6 +326,7 @@ def run(exe, codex):
         Case("limit", ["100", "compact", "ok"], [failed, done, done]),
         Case("context-limit", ["ctx_limit", "compact", "ok"], [failed, done, done]),
         Case("prev-id-400", ["prev_id", "ok"], [failed, done]),
+        Case("goal-active", ["503", "prev_id", "ok"], [failed, failed, done]),
         Case("stream", ["stream", "ok"], [failed, done]),
         Case("persistent", ["503"], [failed] * 4),
         Case("failed-compact", ["100", "401"], [failed, failed]),
@@ -347,8 +349,13 @@ def run(exe, codex):
             tid = thread["id"]
             check(tid not in mock.cases and thread["modelProvider"] == "loopback", "Incorrect thread or provider")
             mock.cases[tid] = case
+            if case.name == "goal-active":
+                client.call("thread/goal/set", {"threadId": tid, "origin": "user", "objective": "WD-ACTIVE-GOAL", "status": "active"})
             initial = [{"type": "text", "text": "WD-CASE-" + case.name}]
-            case.turn = client.call("turn/start", {"threadId": tid, "input": initial})["turn"]["id"]
+            start_params = {"threadId": tid, "input": initial}
+            if case.name == "goal-active":
+                start_params["turnTrigger"] = "goal"
+            case.turn = client.call("turn/start", start_params)["turn"]["id"]
             if case.name == "stopped":
                 check(case.received.wait(5), "Provider did not receive the turn to interrupt")
                 client.call("turn/interrupt", {"threadId": tid, "turnId": case.turn})

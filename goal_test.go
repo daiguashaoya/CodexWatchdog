@@ -43,6 +43,20 @@ func TestGoalVeto(t *testing.T) {
 	if goalVeto(json.RawMessage("null"), task{id: rollID}) != "" {
 		t.Error("explicit goal:null must allow ordinary threads")
 	}
+	// Error-induced blocked/autoPaused on the failing turn must be allowed,
+	// while user pauses and hard limits remain vetoed.
+	if why := goalVeto(json.RawMessage(`{"threadId":"`+rollID+`","status":"blocked","updatedAt":200}`), task{id: rollID, goalBlocked: true}); why != "" {
+		t.Errorf("error-blocked active goal was vetoed: %q", why)
+	}
+	if why := goalVeto(json.RawMessage(`{"threadId":"`+rollID+`","status":"paused","updatedAt":200}`), task{id: rollID, autoPaused: true}); why != "" {
+		t.Errorf("auto-paused active goal was vetoed: %q", why)
+	}
+	if why := goalVeto(json.RawMessage(`{"threadId":"`+rollID+`","status":"paused","updatedAt":200}`), task{id: rollID, goalBlocked: true}); why == "" {
+		t.Error("user pause after blocked goal must remain vetoed")
+	}
+	if why := goalVeto(json.RawMessage(`{"threadId":"`+rollID+`","status":"budgetLimited","updatedAt":200}`), task{id: rollID, goalBlocked: true}); why == "" {
+		t.Error("budgetLimited goal must remain vetoed even when goalBlocked")
+	}
 }
 
 func TestComposerRootOnly(t *testing.T) {
