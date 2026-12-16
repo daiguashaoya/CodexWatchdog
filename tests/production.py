@@ -123,12 +123,13 @@ def run(exe, codex):
                 notices = [json.loads(line)["Message"] for line in log.read_text("utf-8").splitlines()]
                 raise AssertionError(f"Retry cycle timed out after {len(persistent.calls)} HTTP calls. "
                                      f"Last notices: {notices[-4:]}. Active: {heart.read_text('ascii')}")
-            check(client.wait(lambda: heart.read_text("ascii") == "0", 4), "Persistent failure kept a retry pending")
+            check(client.wait(lambda: heart.read_text("ascii") == "1" and "10 分钟" in log.read_text("utf-8"), 4),
+                  "Persistent failure did not enter 10-minute cooldown retry")
             gaps = [b.when - a.when for a, b in zip(persistent.calls, persistent.calls[1:])]
             check(len(gaps) == 3 and all(d >= minimum - .05 for d, minimum in zip(gaps, [5, 10, 20])),
                   f"Production retry intervals were too short: {gaps}")
             # End the timer but leave a fresh monitor file. It must expire before
-            # a five-second retry, cancelling the pending action on tray failure.
+            # a five-second retry, cancelling both pending retries on tray failure.
             stale = Case("stale-heartbeat", ["503", "ok"], ["failed"])
             write(uuid.uuid4().hex)
             stale_id = start(client, root, stale)
@@ -136,8 +137,10 @@ def run(exe, codex):
             check(stale_id[-8:] in log.read_text("utf-8"), "Stale-heartbeat retry never scheduled")
         client.wait(lambda: False, 5.7)
         check(not mock.unexpected.is_set(), "Unexpected endpoint, thread or authorization header")
-        for case in [paused, offline, *cases, persistent, stale]:
+        for case in [paused, offline, *cases, stale]:
             verify(case)
+        check([t["status"] for t in persistent.completed] == ["failed"] * 4 and len(persistent.calls) == 4,
+              f"Unexpected persistent state: {len(persistent.calls)}")
         print("PASS production backoff, pending retry invalidation, active and expired heartbeats, redacted events")
 
 

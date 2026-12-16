@@ -30,7 +30,7 @@ def run(exe, codex):
         ("paused", Case("upstream", ["503", "ok"], ["failed", "completed"])),
         ("blocked", Case("limit", ["100", "compact", "ok"], ["failed", "completed", "completed"])),
         ("paused", Case("stream", ["stream", "ok"], ["failed", "completed"])),
-        ("paused", Case("persistent", ["503"], ["failed"] * 4)),
+        ("paused", Case("persistent", ["503", "503", "503", "503", "503", "ok"], ["failed"] * 5 + ["completed"])),
         ("blocked", Case("pause-during-wait", ["503", "ok"], ["failed"])),
     ]
     with sandbox(exe, codex) as (root, mock, proc):
@@ -55,7 +55,7 @@ def run(exe, codex):
                 check(client.wait(lambda: bool(case.completed), 8), "Pause fixture timed out")
                 goals[tid] = set_goal(client, tid, "paused")
 
-        client.wait(lambda: all(len(c.completed) >= len(c.expected) for _, c in cases), 8)
+        client.wait(lambda: all(len(c.completed) >= len(c.expected) for _, c in cases), 15)
         client.wait(lambda: False, 1)  # Include the 300 ms retry window after a fresh pause.
         check(not mock.unexpected.is_set(), "Unexpected endpoint, thread or authorization header")
         for tid, case in mock.cases.items():

@@ -288,15 +288,15 @@ def verify(case):
     check(starts == [t["id"] for t in case.completed], f"{case.name}: unexpected additional turn")
     continuations = [i for i, req in enumerate(case.calls) if req.continuation]
     expected = {"upstream": [1], "stream": [1], "limit": [2], "context-limit": [2], "prev-id-400": [1],
-                "goal-active": [1, 2], "persistent": [1, 2, 3], "repeat-limit": [2, 4, 6],
-                "approval-retry": [2]}.get(case.name, [])
+                "goal-active": [1, 2], "persistent": [1, 2, 3, 4, 5], "compact-503": [6],
+                "repeat-limit": [2, 4, 6, 8], "approval-retry": [2]}.get(case.name, [])
     check(continuations == expected, f"{case.name}: unexpected continuation(s) {continuations}")
     if case.name == "takeover":
         check(starts[1] == case.manual_turn, "Watchdog replaced the user's follow-up")
     if case.name in ("approval", "approval-retry"):
         check(case.approval_id is None and any(m == "item/completed" and p["item"]["type"] == "commandExecution"
               and p["item"]["status"] == "completed" for m, p in case.events), "Approval was not auto-accepted by Watchdog")
-    if case.name in ("limit", "context-limit", "repeat-limit"):
+    if case.name in ("limit", "context-limit", "repeat-limit", "compact-503"):
         for index in continuations:
             failed, compact, resumed = starts[index-2:index+1]
             check(case.position("turn/completed", failed)
@@ -305,16 +305,18 @@ def verify(case):
                   < case.position("turn/completed", compact)
                   < case.position("turn/started", resumed), "Continuation sent before successful compaction")
             check(case.calls[index].summary, "Continuation missing the new context summary")
-    if case.name in ("failed-compact", "compact-503"):
+    if case.name == "failed-compact":
         for turn in starts[1:]:
             case.position("item/started", turn, "contextCompaction")
         check(not any(m == "item/completed" and p["item"]["type"] == "contextCompaction"
                       for m, p in case.events), "Unexpected compaction success")
     elapsed = [round(b.when - a.when, 3) for a, b in zip(case.calls, case.calls[1:])]
     if case.name in ("persistent", "compact-503", "repeat-limit"):
-        delay = elapsed[::2] if case.name == "repeat-limit" else elapsed
-        check(len(delay) == 3 and all(d >= expected - .04 for d, expected in zip(delay, [.3, .6, 1.2])),
-              f"Retry backoff too short: {elapsed}")
+        want = {"persistent": [.3, .6, 1.2, 2.0, 2.0], "compact-503": [.3, .6, 1.2, 2.0, 2.0],
+                "repeat-limit": [.3, .6, 1.2, 2.0]}[case.name]
+        delay = elapsed[::2] if case.name == "repeat-limit" else elapsed[:len(want)]
+        check(len(delay) == len(want) and all(d >= exp - .04 for d, exp in zip(delay, want)),
+              f"Retry backoff too short: {elapsed} vs {want}")
     print(f"PASS {case.name:<16} turns={'/'.join(states)} HTTP={len(case.calls)} "
           f"continuations={len(continuations)} gaps(s)={elapsed}", flush=True)
 
@@ -328,10 +330,10 @@ def run(exe, codex):
         Case("prev-id-400", ["prev_id", "ok"], [failed, done]),
         Case("goal-active", ["503", "prev_id", "ok"], [failed, failed, done]),
         Case("stream", ["stream", "ok"], [failed, done]),
-        Case("persistent", ["503"], [failed] * 4),
+        Case("persistent", ["503", "503", "503", "503", "503", "ok"], [failed] * 5 + [done]),
         Case("failed-compact", ["100", "401"], [failed, failed]),
-        Case("compact-503", ["100", "503"], [failed] * 4),
-        Case("repeat-limit", ["100", "compact"] * 3 + ["100"], [failed, done] * 3 + [failed]),
+        Case("compact-503", ["100", "503", "503", "503", "503", "compact", "ok"], [failed] * 5 + [done, done]),
+        Case("repeat-limit", ["100", "compact"] * 4 + ["ok"], [failed, done] * 4 + [done]),
         Case("auth-401", ["401"], [failed]),
         Case("normal", ["ok"], [done]),
         Case("stopped", ["hold"], ["interrupted"]),

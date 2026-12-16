@@ -199,3 +199,58 @@ func TestWireAutoApprove(t *testing.T) {
 		t.Fatal("paused bridge did not pass approval through to UI")
 	}
 }
+
+
+func TestSlowRetryAndProgressReset(t *testing.T) {
+	var notices []string
+	var dispatched int
+	e := engine{
+		tasks:   make(map[string]*task),
+		base:    5 * time.Second,
+		slow:    10 * time.Minute,
+		enabled: func() string { return "live" },
+		notice:  func(_, msg string) { notices = append(notices, msg) },
+		check:   func(*task) {},
+		dispatch: func(*task, request) {
+			dispatched++
+		},
+	}
+	wantDelays := []time.Duration{5 * time.Second, 10 * time.Second, 20 * time.Second, 10 * time.Minute, 10 * time.Minute}
+	for i, want := range wantDelays {
+		if got := e.retryDelay(i); got != want {
+			t.Fatalf("attempt %d: got delay %v, want %v", i, got, want)
+		}
+	}
+	// Run 4 consecutive immediate failures (3 fast + 1 slow cooldown).
+	e.server("turn/started", params{ThreadID: rollID, Turn: turn{ID: "t0"}}, false)
+	for round := 0; round < 4; round++ {
+		cur := e.tasks[rollID]
+		e.server("item/started", params{ThreadID: rollID, TurnID: cur.turnID, Item: struct{ Type, ID string }{"userMessage", "u"}}, false)
+		e.server("turn/completed", params{ThreadID: rollID, Turn: turn{ID: cur.turnID, Status: "failed", Error: &failure{Message: "HTTP 503"}}}, false)
+		if cur.phase != waiting {
+			t.Fatalf("round %d: expected waiting phase", round)
+		}
+		e.tick(cur.due.Add(time.Second))
+		e.checked(cur, "")
+		next := e.tasks[rollID]
+		nextID := "t" + string(rune('1'+round))
+		e.server("turn/started", params{ThreadID: rollID, Turn: turn{ID: nextID}}, false)
+		e.ack(next, true, []byte(`{"turn":{"id":"`+nextID+`"}}`))
+	}
+	if dispatched != 4 {
+		t.Fatalf("expected 4 dispatches, got %d", dispatched)
+	}
+	if len(notices) < 2 || !bytes.Contains([]byte(notices[len(notices)-2]), []byte("10 分钟")) {
+		t.Fatalf("expected 10-minute cooldown notice, got %q", notices)
+	}
+	// Once the 4th retry produces real model output, attempts must reset to fast backoff.
+	cur := e.tasks[rollID]
+	e.server("item/started", params{ThreadID: rollID, TurnID: cur.turnID, Item: struct{ Type, ID string }{"agentMessage", "m1"}}, false)
+	if cur.attempts != 0 || !cur.recovered {
+		t.Fatalf("expected attempts reset with recovered=true, got attempts=%d recovered=%t", cur.attempts, cur.recovered)
+	}
+	e.server("turn/completed", params{ThreadID: rollID, Turn: turn{ID: cur.turnID, Status: "completed"}}, false)
+	if e.tasks[rollID] != nil || notices[len(notices)-1] != "任务已恢复并完成" {
+		t.Fatalf("expected recovery completion notice, last=%q", notices[len(notices)-1])
+	}
+}

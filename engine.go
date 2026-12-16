@@ -58,6 +58,7 @@ type task struct {
 	composerAt  int64
 	goalBlocked bool // active goal was automatically marked blocked by this failing turn
 	autoPaused  bool // Desktop automatically paused the active goal on system error
+	recovered   bool // true once at least one recovery attempt was dispatched
 }
 type request struct {
 	Method string
@@ -67,11 +68,14 @@ type engine struct {
 	tasks    map[string]*task
 	ignored  map[string]struct{}
 	base     time.Duration
+	slow     time.Duration
 	enabled  func() string // empty when paused or the tray is gone
 	notice   func(string, string)
 	check    func(*task)
 	dispatch func(*task, request)
 }
+
+const defaultSlowDelay = 10 * time.Minute
 
 var validID = regexp.MustCompile("(?i)^" + rolloutUUID + "$")
 
@@ -263,6 +267,10 @@ func (e *engine) server(method string, p params, isRequest bool) {
 			}
 		} else if t.mode == compact && p.Item.Type == "userMessage" {
 			e.stop(t, "")
+		} else if t.mode == retry && t.attempts > 0 && p.Item.Type != "" && p.Item.Type != "userMessage" && p.Item.Type != "contextCompaction" {
+			// The retry turn is genuinely making progress again; restore fast backoff
+			// so a later unrelated transient fault doesn't wait for the 10-minute cooldown.
+			t.attempts = 0
 		}
 	case "turn/completed":
 		if p.Turn.ID != t.turnID || t.phase != running || t.end != nil {
@@ -293,7 +301,7 @@ func (e *engine) finish(t *task, result turn) {
 			return
 		}
 		message := ""
-		if t.attempts > 0 {
+		if t.recovered || t.attempts > 0 {
 			message = "任务已恢复并完成"
 		}
 		e.stop(t, message)
@@ -312,10 +320,6 @@ func (e *engine) finish(t *task, result turn) {
 		}
 		return
 	}
-	if t.attempts >= 3 {
-		e.stop(t, "本次故障已尝试 3 次，已停止")
-		return
-	}
 	if t.composer && t.mode == nothing && result.RootTurnID == t.turnID && result.StartedAt > 0 {
 		t.composerAt = result.StartedAt
 	}
@@ -326,13 +330,32 @@ func (e *engine) finish(t *task, result turn) {
 	t.mode = reason
 	t.phase = waiting
 	t.checkCompact = false
-	delay := e.base << t.attempts
+	delay := e.retryDelay(t.attempts)
 	t.due = time.Now().Add(delay)
 	label := "上游请求失败，待核对后继续"
 	if reason == compact {
 		label = "待核对后压缩上下文，成功后继续"
 	}
-	e.notice(t.id, fmt.Sprintf("%s（第 %d/3 次，%s 后）", label, t.attempts+1, delay))
+	if t.attempts < 3 {
+		e.notice(t.id, fmt.Sprintf("%s（第 %d/3 次，%s 后）", label, t.attempts+1, formatDelay(delay)))
+	} else {
+		e.notice(t.id, fmt.Sprintf("连续失败已满 3 次，进入定时重试：%s（第 %d 次，%s 后）", label, t.attempts+1, formatDelay(delay)))
+	}
+}
+func (e *engine) retryDelay(attempts int) time.Duration {
+	if attempts < 3 {
+		return e.base << attempts
+	}
+	if e.slow > 0 {
+		return e.slow
+	}
+	return defaultSlowDelay
+}
+func formatDelay(d time.Duration) string {
+	if d >= time.Minute && d%time.Minute == 0 {
+		return fmt.Sprintf("%d 分钟", d/time.Minute)
+	}
+	return d.String()
 }
 func (e *engine) tick(now time.Time) {
 	if len(e.tasks) == 0 {
@@ -370,13 +393,9 @@ func (e *engine) checked(t *task, why string) {
 	} else {
 		count++
 	}
-	if count > 3 {
-		e.stop(t, "已到重试上限")
-		return
-	}
 	next := &task{id: t.id, mode: a, attempts: count, phase: starting, epoch: t.epoch,
 		composerAt: t.composerAt, goalBlocked: t.goalBlocked, autoPaused: t.autoPaused,
-		due: time.Now().Add(45 * time.Second)}
+		recovered: true, due: time.Now().Add(45 * time.Second)}
 	e.tasks[t.id] = next
 	args := map[string]any{"threadId": t.id}
 	if a == compact {
@@ -449,7 +468,7 @@ func preflight(ctx context.Context, rpc caller, home string, t task) string {
 	if last.ID != t.turnID {
 		return "已有其他轮次"
 	}
-	if t.composerAt > 0 && t.attempts == 0 && (last.RootTurnID != last.ID || last.StartedAt != t.composerAt) {
+	if t.composerAt > 0 && !t.recovered && (last.RootTurnID != last.ID || last.StartedAt != t.composerAt) {
 		return "无法核对手动任务的开始时间或来源"
 	}
 	expected := "systemError"
