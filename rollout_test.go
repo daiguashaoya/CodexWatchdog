@@ -67,7 +67,7 @@ func TestRolloutVerification(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			writeRolloutTest(t, file, rollMeta+tc.rows)
-			if got := verifyRollout(file, rollID, rollTurn, tc.compacted); got != tc.want {
+			if got := verifyRollout(file, rollID, rollTurn, tc.compacted, nil); got != tc.want {
 				t.Fatalf("verifyRollout returned %t", got)
 			}
 		})
@@ -78,7 +78,7 @@ func TestRolloutVerification(t *testing.T) {
 		strings.Replace(rollMeta, `"vscode"`, `"vscode","parent_thread_id":"parent"`, 1),
 	} {
 		writeRolloutTest(t, file, meta+rollStart+rollFailed)
-		if verifyRollout(file, rollID, rollTurn, false) {
+		if verifyRollout(file, rollID, rollTurn, false, nil) {
 			t.Fatal("accepted mismatched thread or subagent")
 		}
 	}

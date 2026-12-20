@@ -101,14 +101,16 @@ class Provider(http.server.BaseHTTPRequestHandler):
             case.received.set()
         if mode == "hold":
             case.release.wait(35)
-        if mode in ("503", "100", "401", "prev_id", "ctx_limit"):
+        if mode in ("503", "429", "100", "401", "prev_id", "ctx_limit"):
             message = {"503": "Upstream request failed",
+                       "429": "Too many requests. Try again later.",
                        "100": "Maximum of 100 turns exceeded. Please compact and try again.",
                        "401": "Invalid API key: unauthorized",
                        "prev_id": "previous_response_id is not supported for this model; please send the full conversation history.",
                        "ctx_limit": "context_length_exceeded: Your input exceeds the context window of this model."}[mode]
-            fault = {"503": "server_error", "401": "authentication_error"}.get(mode, "invalid_request_error")
-            code = {"503": 503, "401": 401}.get(mode, 400)
+            fault = {"503": "server_error", "429": "rate_limit_error",
+                     "401": "authentication_error"}.get(mode, "invalid_request_error")
+            code = {"503": 503, "429": 429, "401": 401}.get(mode, 400)
             self.reply(code, encode({"error": {"message": message, "type": fault}}))
             return
         rid = "resp_" + uuid.uuid4().hex

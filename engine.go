@@ -15,7 +15,7 @@ import (
 // removes it even when our read-only preflight RPCs are still in flight.
 type turn struct {
 	ID, Status, RootTurnID string
-	StartedAt              int64
+	StartedAt, CompletedAt int64
 	Error                  *failure
 }
 type params struct {
@@ -379,13 +379,16 @@ func (e *engine) tick(now time.Time) {
 		}
 	}
 }
-func (e *engine) checked(t *task, why string) {
+func (e *engine) checked(t *task, result checkResult) {
 	if !e.live(t) || t.phase != checking {
 		return
 	}
-	if why != "" {
-		e.stop(t, "未恢复，"+why)
+	if result.why != "" {
+		e.stop(t, "未恢复，"+result.why)
 		return
+	}
+	if result.staleIndex {
+		e.notice(t.id, "历史索引滞后，已通过实时事件和本地日志核对最新轮次")
 	}
 	a, count := t.mode, t.attempts
 	if t.checkCompact {
@@ -450,35 +453,62 @@ func goalVeto(raw json.RawMessage, t task) string {
 	}
 }
 
-func preflight(ctx context.Context, rpc caller, home string, t task) string {
+type checkResult struct {
+	why        string
+	staleIndex bool
+}
+
+// A rewritten rollout can leave the paginated history index stuck on an
+// earlier turn. Only trust a strictly older, finished entry as evidence of
+// lag. Times have one-second resolution, so overlapping or tied turns veto.
+func olderIndexedTurn(last turn, t task) bool {
+	switch last.Status {
+	case "completed", "failed", "interrupted":
+	default:
+		return false
+	}
+	end := t.end
+	return end != nil && end.ID == t.turnID && validID.MatchString(end.ID) &&
+		validID.MatchString(end.RootTurnID) && validID.MatchString(last.ID) &&
+		last.StartedAt > 0 && last.CompletedAt >= last.StartedAt &&
+		last.CompletedAt < end.StartedAt && end.CompletedAt >= end.StartedAt
+}
+
+func preflight(ctx context.Context, rpc caller, home string, t task) checkResult {
 	id := map[string]any{"threadId": t.id}
 	var g struct{ Goal json.RawMessage }
 	if rpc(ctx, "thread/goal/get", id, &g) != nil {
-		return "查询目标状态失败（thread/goal/get）"
+		return checkResult{why: "查询目标状态失败（thread/goal/get）"}
 	}
 	if why := goalVeto(g.Goal, t); why != "" {
-		return why
+		return checkResult{why: why}
 	}
 	var list struct{ Data []turn }
 	args := map[string]any{"threadId": t.id, "sortDirection": "desc", "limit": 1, "itemsView": "notLoaded"}
 	if rpc(ctx, "thread/turns/list", args, &list) != nil || len(list.Data) != 1 {
-		return "无法确认最新轮次"
+		return checkResult{why: "无法确认最新轮次"}
 	}
 	last := list.Data[0]
+	var observed *turn
 	if last.ID != t.turnID {
-		return "已有其他轮次"
+		if !olderIndexedTurn(last, t) {
+			return checkResult{why: "已有其他轮次或无法确定轮次先后"}
+		}
+		// Keep the original recovery ticket. Never switch to the indexed turn.
+		observed = t.end
+		last = *observed
 	}
 	if t.composerAt > 0 && !t.recovered && (last.RootTurnID != last.ID || last.StartedAt != t.composerAt) {
-		return "无法核对手动任务的开始时间或来源"
+		return checkResult{why: "无法核对手动任务的开始时间或来源"}
 	}
 	expected := "systemError"
 	if t.checkCompact {
 		expected = "idle"
 		if last.Status != "completed" || last.Error != nil {
-			return "压缩未成功"
+			return checkResult{why: "压缩未成功"}
 		}
-	} else if last.Status != "failed" || classify(last.Error) != t.cause {
-		return "失败状态已变化"
+	} else if last.Status != "failed" || t.cause == nothing || classify(last.Error) != t.cause {
+		return checkResult{why: "失败状态已变化"}
 	}
 	var r struct {
 		Thread struct {
@@ -488,19 +518,22 @@ func preflight(ctx context.Context, rpc caller, home string, t task) string {
 		}
 	}
 	if rpc(ctx, "thread/read", id, &r) != nil || r.Thread.ID != t.id {
-		return "会话不在可恢复状态"
+		return checkResult{why: "会话不在可恢复状态"}
 	}
 	if r.Thread.ParentThreadID != "" || r.Thread.Ephemeral {
-		return "子代理或临时会话不自动恢复"
+		return checkResult{why: "子代理或临时会话不自动恢复"}
 	}
 	if r.Thread.Status.Type != expected {
-		return "会话不在可恢复状态"
+		return checkResult{why: "会话不在可恢复状态"}
 	}
 	path := strings.TrimPrefix(r.Thread.Path, "\\\\?\\")
 	root := filepath.Join(strings.TrimPrefix(home, "\\\\?\\"), "sessions")
 	rel, err := filepath.Rel(root, path)
-	if err != nil || !filepath.IsLocal(rel) || !verifyRollout(path, t.id, t.turnID, t.checkCompact) {
-		return "本地日志未确认该轮终态"
+	if err != nil || !filepath.IsLocal(rel) || !verifyRollout(path, t.id, t.turnID, t.checkCompact, observed) {
+		if observed != nil {
+			return checkResult{why: "历史索引滞后，本地日志未确认最新轮次与实时事件一致"}
+		}
+		return checkResult{why: "本地日志未确认该轮终态"}
 	}
-	return ""
+	return checkResult{staleIndex: observed != nil}
 }

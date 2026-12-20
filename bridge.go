@@ -57,8 +57,8 @@ type query struct {
 	ctx   context.Context
 }
 type verdict struct {
-	t   *task
-	why string
+	t      *task
+	result checkResult
 }
 type pending struct {
 	query *query
@@ -123,9 +123,9 @@ func (b *bridge) startCheck(t *task) {
 	go func() {
 		ctx, cancel := context.WithTimeout(b.ctx, 18*time.Second)
 		defer cancel()
-		why := preflight(ctx, b.rpc, b.home, snapshot)
+		result := preflight(ctx, b.rpc, b.home, snapshot)
 		select {
-		case b.checked <- verdict{t, why}:
+		case b.checked <- verdict{t, result}:
 		case <-b.ctx.Done():
 		}
 	}()
@@ -309,7 +309,7 @@ func (b *bridge) loop(hb func(int)) {
 					return
 				}
 			}
-			b.e.checked(v.t, v.why)
+			b.e.checked(v.t, v.result)
 		case now := <-tick.C:
 			b.e.tick(now)
 		case <-heartbeat.C:

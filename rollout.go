@@ -41,6 +41,9 @@ type rolloutRow struct {
 	Payload   struct {
 		Type        string          `json:"type"`
 		TurnID      string          `json:"turn_id"`
+		RootTurnID  string          `json:"root_turn_id"`
+		StartedAt   int64           `json:"started_at"`
+		CompletedAt int64           `json:"completed_at"`
 		ThreadID    string          `json:"thread_id"`
 		ThreadCamel string          `json:"threadId"`
 		Error       json.RawMessage `json:"error"`
@@ -150,7 +153,7 @@ func rolloutSlice(file *os.File, offset, size int64) ([]byte, int64, bool) {
 // A failure is actionable only when it remains the latest terminal event.
 // This is a veto, never a source of commands. The server's runtime status,
 // turn ID and ownership are independently checked before each write.
-func verifyRollout(path, threadID, turnID string, compacted bool) bool {
+func verifyRollout(path, threadID, turnID string, compacted bool, observed *turn) bool {
 	if threadID == "" || turnID == "" || threadIDFromPath(path) != threadID ||
 		!filepath.IsAbs(path) || strings.EqualFold(filepath.Base(filepath.Dir(path)), "archived_sessions") {
 		return false
@@ -165,7 +168,7 @@ func verifyRollout(path, threadID, turnID string, compacted bool) bool {
 		return false
 	}
 	buf, _, whole := rolloutSlice(file, 0, before.Size())
-	if !whole || !rolloutMatches(buf, before.Size() > rolloutTail, threadID, turnID, compacted) {
+	if !whole || !rolloutMatches(buf, before.Size() > rolloutTail, threadID, turnID, compacted, observed) {
 		return false
 	}
 	after, err := os.Stat(path)
@@ -175,7 +178,7 @@ func verifyRollout(path, threadID, turnID string, compacted bool) bool {
 // Locate the newest turn without decoding earlier runs as current events.
 // A fork can contain another thread's history. Long individual turns and
 // compactions may push their own task_started beyond the bounded tail.
-func rolloutMatches(buf []byte, truncated bool, threadID, turnID string, compacted bool) bool {
+func rolloutMatches(buf []byte, truncated bool, threadID, turnID string, compacted bool, observed *turn) bool {
 	found := false
 	for end := len(buf); end > 0; {
 		start := bytes.LastIndexByte(buf[:end-1], '\n') + 1
@@ -255,6 +258,9 @@ func rolloutMatches(buf []byte, truncated bool, threadID, turnID string, compact
 			if p.TurnID != turnID {
 				return false
 			}
+			if observed != nil && (p.RootTurnID != observed.RootTurnID || p.StartedAt != observed.StartedAt) {
+				return false
+			}
 		case "turn_aborted", "thread_rolled_back":
 			return false
 		case "thread_goal_updated":
@@ -274,6 +280,20 @@ func rolloutMatches(buf []byte, truncated bool, threadID, turnID string, compact
 		case "task_complete":
 			if p.TurnID != turnID {
 				return false
+			}
+			// With a stale index the terminal record must independently match
+			// the live notification, even if the start fell outside the tail.
+			if observed != nil {
+				if p.RootTurnID != observed.RootTurnID || p.StartedAt != observed.StartedAt || p.CompletedAt != observed.CompletedAt {
+					return false
+				}
+				if !compacted {
+					var saved struct{ Message string }
+					if observed.Error == nil || json.Unmarshal(p.Error, &saved) != nil ||
+						saved.Message == "" || saved.Message != observed.Error.Message {
+						return false
+					}
+				}
 			}
 			if compacted {
 				matched = proof && (len(p.Error) == 0 || string(p.Error) == "null") && (len(p.Status) == 0 || string(p.Status) == `"completed"`)
@@ -353,7 +373,7 @@ func (w *rolloutWatcher) scan(ctx context.Context, home string, emit func(Rollou
 			}
 			candidate = RolloutEvent{thread, row.Payload.TurnID, row.Payload.Type, rolloutError(row.Payload.Error), stamp}
 		}
-		if candidate.ErrorText != "" && rolloutIdentity(file, thread, true) && verifyRollout(path, thread, candidate.TurnID, false) {
+		if candidate.ErrorText != "" && rolloutIdentity(file, thread, true) && verifyRollout(path, thread, candidate.TurnID, false, nil) {
 			emit(candidate)
 		}
 		return nil

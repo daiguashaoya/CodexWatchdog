@@ -88,7 +88,7 @@ func TestComposerRootOnly(t *testing.T) {
 				}
 			}
 			b.e.tick(first.due.Add(time.Second))
-			b.e.checked(first, "")
+			b.e.checked(first, checkResult{})
 			next := b.e.tasks[rollID]
 			if next == nil || next == first || next.composer || next.composerAt != tc.want {
 				t.Fatal("retry must inherit only the original cutoff")
@@ -117,7 +117,7 @@ func TestGoalPreflightErrors(t *testing.T) {
 			}
 			return json.Unmarshal([]byte(tc.body), dst)
 		}
-		why := preflight(context.Background(), rpc, "", task{id: rollID, composerAt: 100})
+		why := preflight(context.Background(), rpc, "", task{id: rollID, composerAt: 100}).why
 		if !strings.Contains(why, tc.want) {
 			t.Errorf("unexpected veto %q, expected %q", why, tc.want)
 		}

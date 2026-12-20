@@ -77,7 +77,7 @@ func TestWireCancelDuringCheck(t *testing.T) {
 			} else {
 				fromDesktop(tc.line)
 			}
-			b.e.checked(old, "") // Successful preflight that was already in flight.
+			b.e.checked(old, checkResult{staleIndex: true}) // Successful preflight that was already in flight.
 			if len(b.e.tasks) != 1 || b.e.tasks[other.id] != other {
 				t.Fatal("cancellation did not isolate the target thread")
 			}
@@ -231,7 +231,7 @@ func TestSlowRetryAndProgressReset(t *testing.T) {
 			t.Fatalf("round %d: expected waiting phase", round)
 		}
 		e.tick(cur.due.Add(time.Second))
-		e.checked(cur, "")
+		e.checked(cur, checkResult{})
 		next := e.tasks[rollID]
 		nextID := "t" + string(rune('1'+round))
 		e.server("turn/started", params{ThreadID: rollID, Turn: turn{ID: nextID}}, false)
