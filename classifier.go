@@ -1,9 +1,9 @@
 // Adapted from sybxxx/codex-auto-retry scripts/source/classifier.go (MIT).
 // Blacklist-first recovery policy:
-//   1. Never auto-recover user cancellations, auth/401/403, quota/billing/402,
-//      policy/safety blocks, sandbox errors, or missing-model errors.
-//   2. Auto-compact (then continue) on 100-turn limits or context/token window overflow.
-//   3. Auto-continue ("继续") on all other upstream errors, stream drops, or 4xx/5xx failures.
+//  1. Never auto-recover user cancellations, auth/401/403, quota/billing/402,
+//     policy/safety blocks, sandbox errors, or missing-model errors.
+//  2. Auto-compact (then continue) on 100-turn limits or context/token window overflow.
+//  3. Retry silently on all other upstream errors, stream drops, or 4xx/5xx failures.
 package main
 
 import (

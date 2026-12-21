@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
+	"fmt"
 	"testing"
 	"time"
 )
@@ -34,7 +36,7 @@ func wireBridge(t *testing.T) (*bridge, func(string), func(string)) {
 	b := &bridge{
 		prefix: "private-", toServer: server, toUI: ui, desktop: make(map[string]*task),
 		e: engine{
-			tasks: make(map[string]*task), base: time.Second,
+			tasks: make(map[string]*task), retryInterval: time.Second,
 			enabled:  func() string { return "live" },
 			notice:   func(string, string) {},
 			dispatch: func(_ *task, r request) { t.Fatalf("unexpected dispatch of %s", r.Method) },
@@ -147,7 +149,6 @@ func TestTrackGoalSteerAndSubagents(t *testing.T) {
 	}
 }
 
-
 func TestWireAutoApprove(t *testing.T) {
 	server, ui := &testPipe{}, &testPipe{}
 	paused := false
@@ -156,10 +157,15 @@ func TestWireAutoApprove(t *testing.T) {
 		prefix: "private-", toServer: server, toUI: ui, desktop: make(map[string]*task),
 		autoApprove: func() bool { return true },
 		e: engine{
-			tasks:   make(map[string]*task),
-			base:    time.Second,
-			enabled: func() string { if paused { return "" }; return "live" },
-			notice:  func(_, msg string) { notices = append(notices, msg) },
+			tasks:         make(map[string]*task),
+			retryInterval: time.Second,
+			enabled: func() string {
+				if paused {
+					return ""
+				}
+				return "live"
+			},
+			notice: func(_, msg string) { notices = append(notices, msg) },
 		},
 	}
 	if err := b.fromServer([]byte(`{"method":"turn/started","params":{"threadId":"` + rollID + `","turn":{"id":"t1","status":"inProgress"}}}` + "\n")); err != nil {
@@ -200,57 +206,56 @@ func TestWireAutoApprove(t *testing.T) {
 	}
 }
 
-
-func TestSlowRetryAndProgressReset(t *testing.T) {
+func TestSilentRetryUntilSuccess(t *testing.T) {
 	var notices []string
-	var dispatched int
+	var checked, dispatched int
 	e := engine{
-		tasks:   make(map[string]*task),
-		base:    5 * time.Second,
-		slow:    10 * time.Minute,
-		enabled: func() string { return "live" },
-		notice:  func(_, msg string) { notices = append(notices, msg) },
-		check:   func(*task) {},
-		dispatch: func(*task, request) {
+		tasks:         make(map[string]*task),
+		retryInterval: defaultRetryInterval,
+		enabled:       func() string { return "live" },
+		notice:        func(_, msg string) { notices = append(notices, msg) },
+		check:         func(*task) { checked++ },
+		dispatch: func(_ *task, r request) {
+			body, err := json.Marshal(r.Params)
+			if err != nil || r.Method != "turn/start" || string(body) != `{"input":[],"threadId":"`+rollID+`"}` {
+				t.Fatalf("unexpected recovery request %s %s (%v)", r.Method, body, err)
+			}
 			dispatched++
 		},
 	}
-	wantDelays := []time.Duration{5 * time.Second, 10 * time.Second, 20 * time.Second, 10 * time.Minute, 10 * time.Minute}
-	for i, want := range wantDelays {
-		if got := e.retryDelay(i); got != want {
-			t.Fatalf("attempt %d: got delay %v, want %v", i, got, want)
-		}
-	}
-	// Run 4 consecutive immediate failures (3 fast + 1 slow cooldown).
+	const rounds = 100
 	e.server("turn/started", params{ThreadID: rollID, Turn: turn{ID: "t0"}}, false)
-	for round := 0; round < 4; round++ {
+	for round := 1; round <= rounds; round++ {
 		cur := e.tasks[rollID]
-		e.server("item/started", params{ThreadID: rollID, TurnID: cur.turnID, Item: struct{ Type, ID string }{"userMessage", "u"}}, false)
+		before := time.Now()
 		e.server("turn/completed", params{ThreadID: rollID, Turn: turn{ID: cur.turnID, Status: "failed", Error: &failure{Message: "HTTP 503"}}}, false)
-		if cur.phase != waiting {
-			t.Fatalf("round %d: expected waiting phase", round)
+		if cur.phase != waiting || cur.due.Before(before.Add(5*time.Second)) || cur.due.After(time.Now().Add(5*time.Second)) {
+			t.Fatalf("round %d: expected a fixed five-second wait, got %v", round, cur.due.Sub(before))
 		}
-		e.tick(cur.due.Add(time.Second))
+		due := cur.due
+		e.tick(due.Add(-time.Nanosecond))
+		if checked != round-1 || dispatched != round-1 {
+			t.Fatalf("round %d: started early", round)
+		}
+		e.tick(due)
+		if checked != round || dispatched != round-1 {
+			t.Fatalf("round %d: missing or bypassed preflight", round)
+		}
 		e.checked(cur, checkResult{})
 		next := e.tasks[rollID]
-		nextID := "t" + string(rune('1'+round))
+		nextID := fmt.Sprintf("t%d", round)
 		e.server("turn/started", params{ThreadID: rollID, Turn: turn{ID: nextID}}, false)
 		e.ack(next, true, []byte(`{"turn":{"id":"`+nextID+`"}}`))
+		e.tick(time.Now().Add(time.Minute))
+		if dispatched != round || checked != round || e.tasks[rollID] != next || next.phase != running {
+			t.Fatalf("round %d: retry must wait for the running turn to finish", round)
+		}
 	}
-	if dispatched != 4 {
-		t.Fatalf("expected 4 dispatches, got %d", dispatched)
-	}
-	if len(notices) < 2 || !bytes.Contains([]byte(notices[len(notices)-2]), []byte("10 分钟")) {
-		t.Fatalf("expected 10-minute cooldown notice, got %q", notices)
-	}
-	// Once the 4th retry produces real model output, attempts must reset to fast backoff.
 	cur := e.tasks[rollID]
 	e.server("item/started", params{ThreadID: rollID, TurnID: cur.turnID, Item: struct{ Type, ID string }{"agentMessage", "m1"}}, false)
-	if cur.attempts != 0 || !cur.recovered {
-		t.Fatalf("expected attempts reset with recovered=true, got attempts=%d recovered=%t", cur.attempts, cur.recovered)
-	}
 	e.server("turn/completed", params{ThreadID: rollID, Turn: turn{ID: cur.turnID, Status: "completed"}}, false)
-	if e.tasks[rollID] != nil || notices[len(notices)-1] != "任务已恢复并完成" {
+	e.tick(time.Now().Add(time.Hour))
+	if e.tasks[rollID] != nil || checked != rounds || dispatched != rounds || notices[len(notices)-1] != "任务已恢复并完成" {
 		t.Fatalf("expected recovery completion notice, last=%q", notices[len(notices)-1])
 	}
 }

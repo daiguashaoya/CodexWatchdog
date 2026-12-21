@@ -22,7 +22,7 @@ type params struct {
 	ThreadID, TurnID string
 	Turn             turn
 	Item             struct{ Type, ID string }
-	Status struct {
+	Status           struct {
 		Type        string
 		ActiveFlags []string
 	}
@@ -45,7 +45,7 @@ type task struct {
 	id, turnID, epoch, item, ackID string
 	mode                           action // manual (empty), retry or compact
 	phase                          phase
-	attempts                       int
+	attempts                       int // recoveries dispatched for this task, for logging and preflight only
 	gotItem, acknowledged          bool
 	// Completion can arrive before the RPC reply.
 	end          *turn
@@ -58,24 +58,22 @@ type task struct {
 	composerAt  int64
 	goalBlocked bool // active goal was automatically marked blocked by this failing turn
 	autoPaused  bool // Desktop automatically paused the active goal on system error
-	recovered   bool // true once at least one recovery attempt was dispatched
 }
 type request struct {
 	Method string
 	Params any
 }
 type engine struct {
-	tasks    map[string]*task
-	ignored  map[string]struct{}
-	base     time.Duration
-	slow     time.Duration
-	enabled  func() string // empty when paused or the tray is gone
-	notice   func(string, string)
-	check    func(*task)
-	dispatch func(*task, request)
+	tasks         map[string]*task
+	ignored       map[string]struct{}
+	retryInterval time.Duration
+	enabled       func() string // empty when paused or the tray is gone
+	notice        func(string, string)
+	check         func(*task)
+	dispatch      func(*task, request)
 }
 
-const defaultSlowDelay = 10 * time.Minute
+const defaultRetryInterval = 5 * time.Second
 
 var validID = regexp.MustCompile("(?i)^" + rolloutUUID + "$")
 
@@ -159,7 +157,7 @@ func (e *engine) ack(t *task, ok bool, result json.RawMessage) {
 	case compact:
 		e.notice(t.id, "压缩请求已受理，等待压缩完成")
 	case retry:
-		e.notice(t.id, "继续请求已受理")
+		e.notice(t.id, "静默续跑请求已受理")
 	}
 	if t.end != nil {
 		e.finish(t, *t.end)
@@ -267,10 +265,6 @@ func (e *engine) server(method string, p params, isRequest bool) {
 			}
 		} else if t.mode == compact && p.Item.Type == "userMessage" {
 			e.stop(t, "")
-		} else if t.mode == retry && t.attempts > 0 && p.Item.Type != "" && p.Item.Type != "userMessage" && p.Item.Type != "contextCompaction" {
-			// The retry turn is genuinely making progress again; restore fast backoff
-			// so a later unrelated transient fault doesn't wait for the 10-minute cooldown.
-			t.attempts = 0
 		}
 	case "turn/completed":
 		if p.Turn.ID != t.turnID || t.phase != running || t.end != nil {
@@ -294,14 +288,14 @@ func (e *engine) finish(t *task, result turn) {
 				e.stop(t, "未收到同一轮压缩成功事件，已停止")
 				return
 			}
-			// The compaction and its follow-up share one retry slot.
+			// Recheck the completed compaction before continuing immediately.
 			t.checkCompact = true
 			t.phase = waiting
 			t.due = time.Now().Add(250 * time.Millisecond)
 			return
 		}
 		message := ""
-		if t.recovered || t.attempts > 0 {
+		if t.attempts > 0 {
 			message = "任务已恢复并完成"
 		}
 		e.stop(t, message)
@@ -314,7 +308,7 @@ func (e *engine) finish(t *task, result turn) {
 	reason := classify(result.Error)
 	if reason == nothing {
 		if t.mode == compact {
-			e.stop(t, "压缩失败，未发送继续")
+			e.stop(t, "压缩失败，已停止自动恢复")
 		} else {
 			e.stop(t, "")
 		}
@@ -330,32 +324,12 @@ func (e *engine) finish(t *task, result turn) {
 	t.mode = reason
 	t.phase = waiting
 	t.checkCompact = false
-	delay := e.retryDelay(t.attempts)
-	t.due = time.Now().Add(delay)
-	label := "上游请求失败，待核对后继续"
+	t.due = time.Now().Add(e.retryInterval)
+	label := "上游请求失败，待核对后静默续跑"
 	if reason == compact {
-		label = "待核对后压缩上下文，成功后继续"
+		label = "待核对后压缩上下文，成功后静默续跑"
 	}
-	if t.attempts < 3 {
-		e.notice(t.id, fmt.Sprintf("%s（第 %d/3 次，%s 后）", label, t.attempts+1, formatDelay(delay)))
-	} else {
-		e.notice(t.id, fmt.Sprintf("连续失败已满 3 次，进入定时重试：%s（第 %d 次，%s 后）", label, t.attempts+1, formatDelay(delay)))
-	}
-}
-func (e *engine) retryDelay(attempts int) time.Duration {
-	if attempts < 3 {
-		return e.base << attempts
-	}
-	if e.slow > 0 {
-		return e.slow
-	}
-	return defaultSlowDelay
-}
-func formatDelay(d time.Duration) string {
-	if d >= time.Minute && d%time.Minute == 0 {
-		return fmt.Sprintf("%d 分钟", d/time.Minute)
-	}
-	return d.String()
+	e.notice(t.id, fmt.Sprintf("%s（第 %d 次，%s 后）", label, t.attempts+1, e.retryInterval))
 }
 func (e *engine) tick(now time.Time) {
 	if len(e.tasks) == 0 {
@@ -398,14 +372,16 @@ func (e *engine) checked(t *task, result checkResult) {
 	}
 	next := &task{id: t.id, mode: a, attempts: count, phase: starting, epoch: t.epoch,
 		composerAt: t.composerAt, goalBlocked: t.goalBlocked, autoPaused: t.autoPaused,
-		recovered: true, due: time.Now().Add(45 * time.Second)}
+		due: time.Now().Add(45 * time.Second)}
 	e.tasks[t.id] = next
 	args := map[string]any{"threadId": t.id}
 	if a == compact {
 		e.dispatch(next, request{"thread/compact/start", args})
 		return
 	}
-	args["input"] = []any{map[string]any{"type": "text", "text": "继续", "text_elements": []any{}}}
+	// An empty array starts a new turn without adding a userMessage to history.
+	// An empty text item would still create a userMessage.
+	args["input"] = []any{}
 	e.dispatch(next, request{"turn/start", args})
 }
 
@@ -498,7 +474,7 @@ func preflight(ctx context.Context, rpc caller, home string, t task) checkResult
 		observed = t.end
 		last = *observed
 	}
-	if t.composerAt > 0 && !t.recovered && (last.RootTurnID != last.ID || last.StartedAt != t.composerAt) {
+	if t.composerAt > 0 && t.attempts == 0 && (last.RootTurnID != last.ID || last.StartedAt != t.composerAt) {
 		return checkResult{why: "无法核对手动任务的开始时间或来源"}
 	}
 	expected := "systemError"

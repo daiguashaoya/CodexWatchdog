@@ -2,7 +2,7 @@
 
 Run python tests/e2e.py [path-to-CodexWatchdog.exe]. The client submits one user
 turn per thread except for the explicit manual takeover test. Only the watchdog
-may request compaction or continuation. A synthetic approval is always declined.
+may request compaction or silent continuation.
 """
 import argparse
 import http.server
@@ -32,7 +32,8 @@ def encode(value):
 class Request:
     when: float
     mode: str
-    continuation: bool
+    original_prompt: bool
+    visible_continue: bool
     summary: bool
     other_thread: bool
 
@@ -93,8 +94,8 @@ class Provider(http.server.BaseHTTPRequestHandler):
             index = len(case.calls)
             mode = case.modes[min(index, len(case.modes) - 1)]
             case.calls.append(Request(time.monotonic(), mode,
-                                      bool(texts) and texts[-1].strip() == "继续"
-                                      and data["input"][-1].get("role") == "user",
+                                      "WD-CASE-" + case.name in texts,
+                                      any(t.strip() == "继续" for t in texts),
                                       any("WD-SUMMARY-" + case.name in t for t in texts),
                                       any(t.startswith("WD-CASE-") and t != "WD-CASE-" + case.name
                                           for t in texts)))
@@ -279,7 +280,7 @@ class Client:
         return condition()
 
 
-def verify(case):
+def verify(case, retry_interval=.3):
     states = [t["status"] for t in case.completed]
     check(states == case.expected, f"{case.name}: unexpected turns {states}")
     check(case.turn == case.completed[0]["id"], f"{case.name}: wrong initial turn")
@@ -288,11 +289,24 @@ def verify(case):
     check(not any(r.other_thread for r in case.calls), f"{case.name}: crossed sessions")
     starts = [p["turn"]["id"] for method, p in case.events if method == "turn/started"]
     check(starts == [t["id"] for t in case.completed], f"{case.name}: unexpected additional turn")
-    continuations = [i for i, req in enumerate(case.calls) if req.continuation]
+    # A retry must reach the provider with the existing prompt or compacted
+    # context, without even a blank user message in the Desktop event stream.
+    check(not any(r.visible_continue for r in case.calls), f"{case.name}: sent a visible continuation")
+    manual = [case.turn] + ([case.manual_turn] if case.manual_turn else [])
+    for event in ("item/started", "item/completed"):
+        users = [p["turnId"] for m, p in case.events if m == event and p["item"]["type"] == "userMessage"]
+        check(users == manual, f"{case.name}: unexpected user messages in {event}: {users}")
+    compactions = {p["turnId"] for m, p in case.events
+                   if m == "item/started" and p["item"]["type"] == "contextCompaction"}
+    continuations = [i for i, tid in enumerate(starts) if tid not in manual and tid not in compactions]
     expected = {"upstream": [1], "stream": [1], "limit": [2], "context-limit": [2], "prev-id-400": [1],
                 "goal-active": [1, 2], "persistent": [1, 2, 3, 4, 5], "compact-503": [6],
-                "repeat-limit": [2, 4, 6, 8], "approval-retry": [2]}.get(case.name, [])
+                "repeat-limit": [2, 4, 6, 8], "approval-retry": [1]}.get(case.name, [])
     check(continuations == expected, f"{case.name}: unexpected continuation(s) {continuations}")
+    # A tool approval adds one extra provider call inside the first turn.
+    calls = [r for r in case.calls if r.mode != "approval"]
+    for index in continuations:
+        check(calls[index].original_prompt or calls[index].summary, f"{case.name}: lost task context")
     if case.name == "takeover":
         check(starts[1] == case.manual_turn, "Watchdog replaced the user's follow-up")
     if case.name in ("approval", "approval-retry"):
@@ -306,19 +320,17 @@ def verify(case):
                   < case.position("item/completed", compact, "contextCompaction")
                   < case.position("turn/completed", compact)
                   < case.position("turn/started", resumed), "Continuation sent before successful compaction")
-            check(case.calls[index].summary, "Continuation missing the new context summary")
+            check(calls[index].summary, "Continuation missing the new context summary")
     if case.name == "failed-compact":
         for turn in starts[1:]:
             case.position("item/started", turn, "contextCompaction")
         check(not any(m == "item/completed" and p["item"]["type"] == "contextCompaction"
                       for m, p in case.events), "Unexpected compaction success")
-    elapsed = [round(b.when - a.when, 3) for a, b in zip(case.calls, case.calls[1:])]
-    if case.name in ("persistent", "compact-503", "repeat-limit"):
-        want = {"persistent": [.3, .6, 1.2, 2.0, 2.0], "compact-503": [.3, .6, 1.2, 2.0, 2.0],
-                "repeat-limit": [.3, .6, 1.2, 2.0]}[case.name]
-        delay = elapsed[::2] if case.name == "repeat-limit" else elapsed[:len(want)]
-        check(len(delay) == len(want) and all(d >= exp - .04 for d, exp in zip(delay, want)),
-              f"Retry backoff too short: {elapsed} vs {want}")
+    elapsed = [round(b.when - a.when, 3) for a, b in zip(calls, calls[1:])]
+    for i, delay in enumerate(elapsed):
+        if states[i] == "failed" and starts[i+1] != case.manual_turn:
+            check(retry_interval - .05 <= delay < retry_interval + 2,
+                  f"{case.name}: expected fixed {retry_interval}s retry interval, got {elapsed}")
     print(f"PASS {case.name:<16} turns={'/'.join(states)} HTTP={len(case.calls)} "
           f"continuations={len(continuations)} gaps(s)={elapsed}", flush=True)
 
@@ -375,15 +387,15 @@ def run(exe, codex):
         enough = lambda: all(len(c.completed) >= len(c.expected) for c in cases[:-1])
         if not client.wait(enough, 20):
             raise TimeoutError(str({c.name: ([t["status"] for t in c.completed], len(c.calls)) for c in cases}))
-        # Even an erroneous fourth retry (2.4 s at test speed) must be detectable.
-        client.wait(lambda: False, 2.8)
+        # Give stray retries time to surface after success or cancellation.
+        client.wait(lambda: False, 1)
         check(not running.completed and len(running.calls) == 1, "Interference with running turn")
         running.release.set()
         check(client.wait(lambda: bool(running.completed), 5), "Long running turn did not finish")
         check(not mock.unexpected.is_set(), "Unexpected endpoint, thread or authorization header")
         for case in cases:
             verify(case)
-        print(f"PASS {len(cases)} isolated threads. Verified same-thread continuation and summary propagation.")
+        print(f"PASS {len(cases)} isolated threads. Verified silent retries and summary propagation.")
 
 
 def binaries(description):

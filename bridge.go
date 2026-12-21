@@ -334,7 +334,7 @@ func (b *bridge) loop(hb func(int)) {
 		}
 	}
 }
-func runBridge(cmd *exec.Cmd, home string, enabled func() string, autoApprove func() bool, notice func(string, string), hb func(int), base, slow time.Duration) error {
+func runBridge(cmd *exec.Cmd, home string, enabled func() string, autoApprove func() bool, notice func(string, string), hb func(int), retryInterval time.Duration) error {
 	in, err := cmd.StdinPipe()
 	if err != nil {
 		return err
@@ -350,7 +350,7 @@ func runBridge(cmd *exec.Cmd, home string, enabled func() string, autoApprove fu
 	defer cancel()
 	b := &bridge{ctx: ctx, cancel: cancel, home: home, prefix: "watchdog-" + randomID() + "-", client: make(chan []byte, 8), server: make(chan []byte, 8), queries: make(chan *query), checked: make(chan verdict),
 		private: make(map[string]pending), desktop: make(map[string]*task), toServer: in, toUI: os.Stdout, autoApprove: autoApprove}
-	b.e = engine{tasks: make(map[string]*task), base: base, slow: slow, enabled: enabled, notice: notice, check: b.startCheck, dispatch: func(t *task, r request) { b.send(r, pending{task: t}) }}
+	b.e = engine{tasks: make(map[string]*task), retryInterval: retryInterval, enabled: enabled, notice: notice, check: b.startCheck, dispatch: func(t *task, r request) { b.send(r, pending{task: t}) }}
 	go stream(ctx, os.Stdin, b.client)
 	go stream(ctx, out, b.server)
 	b.loop(hb)

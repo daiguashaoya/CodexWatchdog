@@ -107,9 +107,6 @@ def run(exe, codex):
             check(client.wait(lambda: all(len(c.completed) >= len(c.expected) for c in cases), 15),
                   "Production bridge did not complete the expected recoveries")
             check(client.wait(lambda: heart.read_text("ascii") == "0", 4), "Heartbeat did not return to zero")
-            for case in cases[:2]:
-                delay = case.calls[1].when - case.calls[0].when
-                check(delay >= 4.95, f"Production backoff was too short: {delay}")
             first_log = log.read_text("utf-8")
             entries = [json.loads(line) for line in first_log.splitlines()]
             check(all(any(entry["Session"] == tid[-8:] for entry in entries) for tid in ids[:2]),
@@ -117,19 +114,24 @@ def run(exe, codex):
             check(all(x not in first_log for x in ("WD-CASE-", "WD-SUMMARY-", "WD-OK-", "127.0.0.1",
                                                      "Upstream request failed", "Maximum of 100 turns")),
                   "Unexpected request content in the local notification log")
-            persistent = Case("persistent", ["503"], ["failed"] * 4)
-            start(client, root, persistent)
-            if not client.wait(lambda: len(persistent.completed) == 4, 50):
+            persistent = Case("persistent", ["503", "429", "503", "503", "503", "ok"],
+                              ["failed"] * 5 + ["completed"])
+            persistent_id = start(client, root, persistent)
+            if not client.wait(lambda: len(persistent.completed) >= len(persistent.expected), 38):
                 notices = [json.loads(line)["Message"] for line in log.read_text("utf-8").splitlines()]
                 raise AssertionError(f"Retry cycle timed out after {len(persistent.calls)} HTTP calls. "
                                      f"Last notices: {notices[-4:]}. Active: {heart.read_text('ascii')}")
-            check(client.wait(lambda: heart.read_text("ascii") == "1" and "10 分钟" in log.read_text("utf-8"), 4),
-                  "Persistent failure did not enter 10-minute cooldown retry")
-            gaps = [b.when - a.when for a, b in zip(persistent.calls, persistent.calls[1:])]
-            check(len(gaps) == 3 and all(d >= minimum - .05 for d, minimum in zip(gaps, [5, 10, 20])),
-                  f"Production retry intervals were too short: {gaps}")
+            check(client.wait(lambda: heart.read_text("ascii") == "0", 4), "Still retrying after recovery")
+            for tid, case in zip([*ids, persistent_id], [*cases, persistent]):
+                turns = client.call("thread/turns/list", {
+                    "threadId": tid, "itemsView": "full", "sortDirection": "asc",
+                })["data"]
+                check([t["id"] for t in turns] == [t["id"] for t in case.completed],
+                      f"{case.name}: missing persisted turns")
+                users = [t["id"] for t in turns for item in t["items"] if item["type"] == "userMessage"]
+                check(users == [case.turn], f"{case.name}: unexpected persisted user messages")
             # End the timer but leave a fresh monitor file. It must expire before
-            # a five-second retry, cancelling both pending retries on tray failure.
+            # a five-second retry, cancelling the pending retry on tray failure.
             stale = Case("stale-heartbeat", ["503", "ok"], ["failed"])
             write(uuid.uuid4().hex)
             stale_id = start(client, root, stale)
@@ -137,11 +139,9 @@ def run(exe, codex):
             check(stale_id[-8:] in log.read_text("utf-8"), "Stale-heartbeat retry never scheduled")
         client.wait(lambda: False, 5.7)
         check(not mock.unexpected.is_set(), "Unexpected endpoint, thread or authorization header")
-        for case in [paused, offline, *cases, stale]:
-            verify(case)
-        check([t["status"] for t in persistent.completed] == ["failed"] * 4 and len(persistent.calls) == 4,
-              f"Unexpected persistent state: {len(persistent.calls)}")
-        print("PASS production backoff, pending retry invalidation, active and expired heartbeats, redacted events")
+        for case in [paused, offline, *cases, persistent, stale]:
+            verify(case, retry_interval=5)
+        print("PASS fixed 5s retries, silent history, pending retry invalidation, heartbeats, redacted events")
 
 
 if __name__ == "__main__":
