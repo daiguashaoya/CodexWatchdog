@@ -1,9 +1,11 @@
 @echo off
 setlocal
 pushd "%~dp0"
-go test ./... || goto failed
-go vet ./... || goto failed
-go build -trimpath -ldflags "-s -w -H=windowsgui" -o CodexWatchdog.exe . || goto failed
+set "GO=%~dp0.tools\go\bin\go.exe"
+if not exist "%GO%" set "GO=go"
+"%GO%" test ./... || goto failed
+"%GO%" vet ./... || goto failed
+"%GO%" build -trimpath -ldflags "-s -w -H=windowsgui" -o CodexWatchdog.exe . || goto failed
 popd
 exit /b 0
 :failed

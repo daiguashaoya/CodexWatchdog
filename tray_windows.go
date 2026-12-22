@@ -27,6 +27,8 @@ type TrayOptions struct {
 	Exit           func()
 	Open           func()
 	Launch         func()
+	WrapperEnabled func() bool
+	SetWrapper     func(bool) error
 	StartupCommand string
 	Notices        <-chan string
 }
@@ -39,6 +41,7 @@ const (
 	menuStartup        = 1004
 	menuLaunch         = 1005
 	menuAutoApprove    = 1006
+	menuWrapper        = 1007
 	wmDestroy          = 0x0002
 	wmTimer            = 0x0113
 	wmClose            = 0x0010
@@ -132,6 +135,7 @@ var (
 	procTrackPopupMenu    = trayUser32.NewProc("TrackPopupMenu")
 	procDestroyMenu       = trayUser32.NewProc("DestroyMenu")
 	procGetCursorPos      = trayUser32.NewProc("GetCursorPos")
+	procSetForegroundWnd  = trayUser32.NewProc("SetForegroundWindow")
 	procShellNotifyIcon   = trayShell32.NewProc("Shell_NotifyIconW")
 	procGetModuleHandle   = trayKernel32.NewProc("GetModuleHandleW")
 	trayWindowProc        = syscall.NewCallback(trayWndProc)
@@ -333,6 +337,13 @@ func (a *trayApp) showMenu() {
 		}
 		appendTrayMenu(menu, approveFlags, menuAutoApprove, "自动批准审批")
 	}
+	if a.opts.WrapperEnabled != nil && a.opts.SetWrapper != nil {
+		wrapperFlags := uint32(mfString)
+		if a.opts.WrapperEnabled() {
+			wrapperFlags |= mfChecked
+		}
+		appendTrayMenu(menu, wrapperFlags, menuWrapper, "监视所有新 Codex 实例")
+	}
 	enabled, err := trayStartupEnabled(a.opts.StartupCommand)
 	flags := uint32(mfString)
 	if enabled {
@@ -349,7 +360,10 @@ func (a *trayApp) showMenu() {
 	appendTrayMenu(menu, mfString, menuExit, "退出监控")
 	var point trayPoint
 	procGetCursorPos.Call(uintptr(unsafe.Pointer(&point)))
-	// Never bring the hidden window or Codex to the foreground.
+	// TrackPopupMenu needs an active owner to dismiss the menu when focus moves
+	// to another window. The owner is a zero-sized tool window, so this does not
+	// expose a visible window or change the active Codex window.
+	procSetForegroundWnd.Call(a.hwnd)
 	command, _, _ := procTrackPopupMenu.Call(menu, tpmRightButton|tpmReturnCmd, uintptr(point.X), uintptr(point.Y), 0, a.hwnd, 0)
 	switch command {
 	case menuLaunch:
@@ -364,6 +378,18 @@ func (a *trayApp) showMenu() {
 	case menuAutoApprove:
 		if a.opts.AutoApprove != nil && a.opts.SetAutoApprove != nil {
 			a.opts.SetAutoApprove(!a.opts.AutoApprove())
+			a.refresh()
+		}
+	case menuWrapper:
+		if a.opts.WrapperEnabled != nil && a.opts.SetWrapper != nil {
+			enabled := a.opts.WrapperEnabled()
+			if err := a.opts.SetWrapper(!enabled); err != nil {
+				a.notify(trayName, "无法更新 Codex 实例接管设置，请检查启动脚本。")
+			} else if enabled {
+				a.notify(trayName, "已关闭新 Codex 实例监视。请重启 Cockpit 使环境变量恢复。")
+			} else {
+				a.notify(trayName, "已启用新 Codex 实例监视。请重启 Cockpit，之后新实例会自动接入。")
+			}
 			a.refresh()
 		}
 	case menuStartup:

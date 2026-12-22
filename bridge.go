@@ -12,6 +12,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"sort"
 	"strings"
 	"syscall"
 	"time"
@@ -82,6 +83,17 @@ type bridge struct {
 	ready        bool
 	autoApprove  func() bool
 	autoApproved map[string]time.Time
+	owned        map[string]struct{}
+}
+
+func (b *bridge) rememberThread(id string) {
+	if id == "" {
+		return
+	}
+	if b.owned == nil {
+		b.owned = make(map[string]struct{})
+	}
+	b.owned[id] = struct{}{}
 }
 
 func stream(ctx context.Context, r io.Reader, out chan []byte) {
@@ -146,6 +158,7 @@ func (b *bridge) send(req request, p pending) {
 func (b *bridge) fromDesktop(line []byte) error {
 	var m routedRequest
 	if json.Unmarshal(line, &m) == nil && m.Method != "" {
+		b.rememberThread(m.Params.ThreadID)
 		if m.Method == "initialize" && m.hasID() && !b.ready {
 			b.initializeID = string(m.ID)
 		}
@@ -235,6 +248,7 @@ func (b *bridge) fromServer(line []byte) error {
 		}
 	} else {
 		if m.Method != "" {
+			b.rememberThread(m.Params.ThreadID)
 			b.e.server(m.Method, m.Params, m.hasID())
 		} else if m.hasID() {
 			// Desktop 26.1209 goes straight to regular requests after a
@@ -265,7 +279,16 @@ func (b *bridge) fromServer(line []byte) error {
 	_, err := b.toUI.Write(line)
 	return err
 }
-func (b *bridge) loop(hb func(int)) {
+func (b *bridge) sessionIDs() []string {
+	ids := make([]string, 0, len(b.owned))
+	for id := range b.owned {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+func (b *bridge) loop(hb func(int, []string)) {
 	defer b.cancel()
 	defer b.toServer.Close()
 	tick := time.NewTicker(50 * time.Millisecond)
@@ -314,7 +337,7 @@ func (b *bridge) loop(hb func(int)) {
 			b.e.tick(now)
 		case <-heartbeat.C:
 			if b.ready {
-				hb(len(b.e.tasks))
+				hb(len(b.e.tasks), b.sessionIDs())
 			}
 			for key, p := range b.private {
 				if p.query != nil && p.query.ctx.Err() != nil || p.task != nil && b.e.tasks[p.task.id] != p.task {
@@ -334,7 +357,7 @@ func (b *bridge) loop(hb func(int)) {
 		}
 	}
 }
-func runBridge(cmd *exec.Cmd, home string, enabled func() string, autoApprove func() bool, notice func(string, string), hb func(int), retryInterval time.Duration) error {
+func runBridge(cmd *exec.Cmd, home string, enabled func() string, autoApprove func() bool, notice func(string, string), hb func(int, []string), retryInterval time.Duration) error {
 	in, err := cmd.StdinPipe()
 	if err != nil {
 		return err
@@ -349,7 +372,7 @@ func runBridge(cmd *exec.Cmd, home string, enabled func() string, autoApprove fu
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	b := &bridge{ctx: ctx, cancel: cancel, home: home, prefix: "watchdog-" + randomID() + "-", client: make(chan []byte, 8), server: make(chan []byte, 8), queries: make(chan *query), checked: make(chan verdict),
-		private: make(map[string]pending), desktop: make(map[string]*task), toServer: in, toUI: os.Stdout, autoApprove: autoApprove}
+		private: make(map[string]pending), desktop: make(map[string]*task), owned: make(map[string]struct{}), toServer: in, toUI: os.Stdout, autoApprove: autoApprove}
 	b.e = engine{tasks: make(map[string]*task), retryInterval: retryInterval, enabled: enabled, notice: notice, check: b.startCheck, dispatch: func(t *task, r request) { b.send(r, pending{task: t}) }}
 	go stream(ctx, os.Stdin, b.client)
 	go stream(ctx, out, b.server)
