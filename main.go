@@ -26,12 +26,6 @@ func main() {
 		dir = os.Getenv("WATCHDOG_STATE")
 	}
 	real := os.Getenv("WATCHDOG_CODEX_EXE")
-	// Cockpit and other Codex launchers may provide the bundled CLI through
-	// the runtime path instead of the Watchdog-specific variable. Accepting it
-	// keeps the same wrapper usable without changing the Desktop environment.
-	if real == "" {
-		real = os.Getenv("CODEX_APP_RUNTIME_CLI_PATH")
-	}
 	if real == "" && (len(args) == 0 || args[0] == "tray" || args[0] == "launch") {
 		if err := controller(self, dir, home, len(args) == 0 || args[0] == "launch"); err != nil {
 			os.Exit(1)
@@ -47,7 +41,7 @@ func main() {
 		gate := func() string { return trayEpoch(dir) }
 		approve := func() bool { return autoApproveEnabled(dir) }
 		notify := func(id, msg string) { record(dir, id, msg) }
-		hb := func(count int, sessions []string) { writePulse(dir, count, sessions) }
+		hb := func(count int) { writePulse(dir, count) }
 		if os.Getenv("WATCHDOG_TEST") == "1" && filepath.Base(home) == "CODEX_HOME" && strings.HasPrefix(filepath.Base(filepath.Dir(home)), "wdlab-") && os.Getenv("CODEX_INTERNAL_ORIGINATOR_OVERRIDE") == "" {
 			retryInterval = 300 * time.Millisecond
 			gate = func() string { return "isolated" }
@@ -58,7 +52,7 @@ func main() {
 				}
 				fmt.Fprintln(os.Stderr, id, msg)
 			}
-			hb = func(int, []string) {}
+			hb = func(int) {}
 		}
 		err = runBridge(cmd, home, gate, approve, notify, hb, retryInterval)
 	} else {

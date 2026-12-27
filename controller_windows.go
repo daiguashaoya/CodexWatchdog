@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"golang.org/x/sys/windows"
-	"golang.org/x/sys/windows/registry"
 )
 
 // Control files contain only a fresh run ID / a count. Exiting the tray
@@ -144,31 +143,8 @@ func (m *monitorPulse) publishLocked() {
 	}
 }
 
-func writePulse(dir string, n int, sessions []string) {
+func writePulse(dir string, n int) {
 	_ = put(dir, fmt.Sprintf("bridge-%d", os.Getpid()), fmt.Sprint(n))
-	_ = put(dir, fmt.Sprintf("bridge-%d-sessions", os.Getpid()), strings.Join(sessions, "\n"))
-}
-
-func bridgeOwnsThread(dir, thread string) bool {
-	if thread == "" {
-		return false
-	}
-	matches, _ := filepath.Glob(filepath.Join(dir, "bridge-*-sessions"))
-	for _, path := range matches {
-		if !fresh(path) {
-			continue
-		}
-		data, err := os.ReadFile(path)
-		if err != nil {
-			continue
-		}
-		for _, id := range strings.Fields(string(data)) {
-			if strings.EqualFold(id, thread) {
-				return true
-			}
-		}
-	}
-	return false
 }
 func autoApproveEnabled(dir string) bool {
 	p := stateFile(dir, "auto-approve")
@@ -194,40 +170,11 @@ func setAutoApprove(dir string, enabled bool) {
 	}
 	_ = put(dir, "auto-approve", val)
 }
-
-func wrapperEnvironmentEnabled(self string) bool {
-	key, err := registry.OpenKey(registry.CURRENT_USER, `Environment`, registry.QUERY_VALUE)
-	if err != nil {
-		return false
-	}
-	defer key.Close()
-	command, _, err := key.GetStringValue("CODEX_CLI_PATH")
-	if err != nil || !strings.EqualFold(strings.Trim(strings.TrimSpace(command), `"`), self) {
-		return false
-	}
-	real, _, err := key.GetStringValue("WATCHDOG_CODEX_EXE")
-	return err == nil && filepath.IsAbs(real) && strings.EqualFold(filepath.Base(real), "codex.exe")
-}
-
-func setWrapperEnvironment(self string, enabled bool) error {
-	ps := filepath.Join(os.Getenv("SystemRoot"), "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
-	script := filepath.Join(filepath.Dir(self), "Launch.ps1")
-	args := []string{"-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script}
-	if enabled {
-		args = append(args, "-ConfigureWrapper")
-	} else {
-		args = append(args, "-DisableWrapper")
-	}
-	cmd := exec.Command(ps, args...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NO_WINDOW}
-	return cmd.Run()
-}
 func status(dir string) (string, bool) {
 	matches, _ := filepath.Glob(filepath.Join(dir, "bridge-*"))
 	total, n := 0, 0
 	for _, p := range matches {
-		name := strings.TrimPrefix(filepath.Base(p), "bridge-")
-		if name == filepath.Base(p) || name == "" || strings.Trim(name, "0123456789") != "" || !fresh(p) {
+		if !fresh(p) || strings.HasSuffix(p, ".tmp") {
 			continue
 		}
 		b, err := os.ReadFile(p)
@@ -371,11 +318,11 @@ func controller(self, dir, home string, open bool) error {
 		if monitor.paused() {
 			return
 		}
-		if bridgeOwnsThread(dir, ev.ThreadID) {
+		if _, ok := status(dir); ok {
 			return
 		}
 		if classify(&failure{Message: ev.ErrorText}) != nothing {
-			record(dir, ev.ThreadID, "检测到 Codex 实例失败。当前仅提醒，无法接管已有实例的通信。")
+			record(dir, ev.ThreadID, "检测到失败。当前仅提醒，请从托盘启动受监控的 Codex。")
 		}
 	})
 	start := func() {
@@ -393,7 +340,7 @@ func controller(self, dir, home string, open bool) error {
 		start()
 	}
 	return runTray(TrayOptions{Status: func() string { s, _ := status(dir); return s }, Paused: monitor.paused,
-		SetPaused:   monitor.setPaused,
+		SetPaused: monitor.setPaused,
 		AutoApprove: autoApprove.Load,
 		SetAutoApprove: func(v bool) {
 			autoApprove.Store(v)
@@ -405,7 +352,5 @@ func controller(self, dir, home string, open bool) error {
 			}
 		},
 		Exit: cancel, Launch: start, Open: func() { _ = exec.Command(filepath.Join(os.Getenv("SystemRoot"), "explorer.exe"), dir).Start() },
-		WrapperEnabled: func() bool { return wrapperEnvironmentEnabled(self) },
-		SetWrapper:     func(enabled bool) error { return setWrapperEnvironment(self, enabled) },
 		StartupCommand: "\"" + self + "\" tray", Notices: notify})
 }

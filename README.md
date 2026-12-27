@@ -1,6 +1,6 @@
 # Codex Watchdog · Windows 11
 
-Codex Watchdog 在本机跟踪由它启动的 Codex Desktop，也会扫描同一 `CODEX_HOME` 下由其他启动器创建的 Desktop 会话。由 Watchdog 桥接的实例遇到可恢复的上游故障或断流时，它会在原会话中**静默续跑**。其他启动器已经持有标准输入输出的实例会记录故障提醒，但无法在启动后接管通信。每次确认失败后固定等待 **5 秒**再重试，次数不限。遇到 100 turns 上限时，先压缩上下文，确认成功后再续跑。
+Codex Watchdog 在本机跟踪由它启动的 Codex Desktop。遇到可恢复的上游故障或断流时，它会在原会话中**静默续跑**。每次确认失败后固定等待 **5 秒**再重试，次数不限。遇到 100 turns 上限时，先压缩上下文，确认成功后再续跑。
 
 ## 切换到静默续跑版
 
@@ -18,9 +18,7 @@ Codex Watchdog 在本机跟踪由它启动的 Codex Desktop，也会扫描同一
 2. 双击同目录的 **`Start.cmd`**。它会启动 Watchdog 托盘和 Codex Desktop。直接运行发行包无需安装 Go 或 Python。
 3. 将鼠标悬停在通知区域的 **Codex Watchdog** 图标上。看到 **已连接 · 正在跟踪 0 个任务** 后，即可在新会话或已有会话里发送任务。任务开始后数字会更新。
 
-**已打开的普通 Desktop 不会被强制关闭或接管。** 同一 `CODEX_HOME` 下由 Cockpit 等启动器创建的 Desktop 会被日志扫描发现，托盘会提示新出现的故障，状态仍显示“仅日志提醒”。方便时完全退出 Desktop，再从托盘选择“启动受监控的 Codex”。若希望 Cockpit 实例也能自动续跑，请把 Cockpit 使用的 `CODEX_CLI_PATH` 指向 `CodexWatchdog.exe`，并让它同时提供真实捆绑 CLI 的绝对路径。Watchdog 会读取 `WATCHDOG_CODEX_EXE`，也兼容 `CODEX_APP_RUNTIME_CLI_PATH`。以后需要自动恢复时也通过这个入口或 `Start.cmd` 打开。
-
-托盘菜单中的 **监视所有新 Codex 实例** 可以自动完成上述接入。启用后，Watchdog 会把自身包装器和 Desktop 自带 CLI 写入当前用户环境变量。重启 Cockpit 一次，之后由 Cockpit 新建的实例会自动经过 Watchdog，同时继续使用该实例自己的 API 配置。以后增加监视实例只需在 Cockpit 中新建实例，不需要修改 Watchdog。关闭该开关会移除 Watchdog 写入的环境变量。
+**已打开的普通 Desktop 不会被强制关闭或接管。** 此时托盘显示“仅日志提醒”，只提示新出现的故障。方便时完全退出 Desktop，再从托盘选择“启动受监控的 Codex”。以后需要自动恢复时也通过这个入口或 `Start.cmd` 打开。
 
 ## 托盘与退出
 
