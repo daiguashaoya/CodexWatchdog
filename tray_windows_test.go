@@ -5,6 +5,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"testing"
 	"time"
@@ -111,5 +112,23 @@ func TestTraySmoke(t *testing.T) {
 	}
 	if refreshed < 2 || opened != 1 || exited != 1 || !registered {
 		t.Fatalf("unexpected tray state: refresh=%d open=%d exit=%d registered=%t", refreshed, opened, exited, registered)
+	}
+}
+
+// This dedicated test process is driven by tests/tray_menu.ps1 via Explorer.
+// It never launches Codex, changes startup settings or touches the live tray.
+func TestTrayMenuFixture(t *testing.T) {
+	if os.Getenv("WATCHDOG_TRAY_MENU") != "1" {
+		t.Skip("run tests/tray_menu.ps1 on an interactive desktop")
+	}
+	label := fmt.Sprintf("WD-Tray-%d", os.Getpid())
+	if err := runTray(TrayOptions{
+		Status:    func() string { return label },
+		Paused:    func() bool { return false },
+		SetPaused: func(bool) { t.Error("outside click selected Pause") },
+		Open:      func() { t.Error("outside click selected Open") },
+		Exit:      func() {},
+	}); err != nil {
+		t.Fatal(err)
 	}
 }

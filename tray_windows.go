@@ -132,6 +132,7 @@ var (
 	procTrackPopupMenu    = trayUser32.NewProc("TrackPopupMenu")
 	procDestroyMenu       = trayUser32.NewProc("DestroyMenu")
 	procGetCursorPos      = trayUser32.NewProc("GetCursorPos")
+	procSetForegroundWnd  = trayUser32.NewProc("SetForegroundWindow")
 	procShellNotifyIcon   = trayShell32.NewProc("Shell_NotifyIconW")
 	procGetModuleHandle   = trayKernel32.NewProc("GetModuleHandleW")
 	trayWindowProc        = syscall.NewCallback(trayWndProc)
@@ -164,8 +165,9 @@ func runTray(opts TrayOptions) error {
 	if result, _, err := procRegisterClassEx.Call(uintptr(unsafe.Pointer(&wc))); result == 0 {
 		return fmt.Errorf("register tray window: %w", err)
 	}
-	const noActivateToolWindow = 0x08000000 | 0x80
-	hwnd, _, err := procCreateWindowEx.Call(noActivateToolWindow, uintptr(unsafe.Pointer(className)), uintptr(unsafe.Pointer(className)), 0, 0, 0, 0, 0, 0, 0, instance, 0)
+	// Keep the owner hidden and out of Alt+Tab, but allow menu activation.
+	const wsExToolWindow, wsPopup = 0x80, 0x80000000
+	hwnd, _, err := procCreateWindowEx.Call(wsExToolWindow, uintptr(unsafe.Pointer(className)), uintptr(unsafe.Pointer(className)), wsPopup, 0, 0, 0, 0, 0, 0, instance, 0)
 	if hwnd == 0 {
 		return fmt.Errorf("create tray window: %w", err)
 	}
@@ -349,8 +351,12 @@ func (a *trayApp) showMenu() {
 	appendTrayMenu(menu, mfString, menuExit, "退出监控")
 	var point trayPoint
 	procGetCursorPos.Call(uintptr(unsafe.Pointer(&point)))
-	// Never bring the hidden window or Codex to the foreground.
+	// Explorer's notification area (including the overflow flyout) owns focus.
+	// TrackPopupMenu needs our window in the foreground for outside clicks to
+	// dismiss it. Post WM_NULL immediately afterwards so it can reopen reliably.
+	procSetForegroundWnd.Call(a.hwnd)
 	command, _, _ := procTrackPopupMenu.Call(menu, tpmRightButton|tpmReturnCmd, uintptr(point.X), uintptr(point.Y), 0, a.hwnd, 0)
+	procPostMessage.Call(a.hwnd, wmNull, 0, 0)
 	switch command {
 	case menuLaunch:
 		if a.opts.Launch != nil {
@@ -377,7 +383,6 @@ func (a *trayApp) showMenu() {
 	case menuExit:
 		procPostMessage.Call(a.hwnd, wmClose, 0, 0)
 	}
-	procPostMessage.Call(a.hwnd, wmNull, 0, 0)
 }
 
 func trayStartupEnabled(command string) (bool, error) {

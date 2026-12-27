@@ -43,19 +43,141 @@ func TestGoalVeto(t *testing.T) {
 	if goalVeto(json.RawMessage("null"), task{id: rollID}) != "" {
 		t.Error("explicit goal:null must allow ordinary threads")
 	}
-	// Error-induced blocked/autoPaused on the failing turn must be allowed,
-	// while user pauses and hard limits remain vetoed.
-	if why := goalVeto(json.RawMessage(`{"threadId":"`+rollID+`","status":"blocked","updatedAt":200}`), task{id: rollID, goalBlocked: true}); why != "" {
-		t.Errorf("error-blocked active goal was vetoed: %q", why)
+	for _, status := range []string{"blocked", "paused"} {
+		goal := threadGoal{ThreadID: rollID, Status: status, UpdatedAt: 200}
+		ticket := task{id: rollID, interruptedGoal: &goal}
+		raw := fmt.Sprintf(`{"threadId":%q,"status":%q,"updatedAt":200}`, rollID, status)
+		if why := goalVeto(json.RawMessage(raw), ticket); why != "" {
+			t.Errorf("error-induced %s was vetoed: %q", status, why)
+		}
+		ticket.end = &turn{StartedAt: 201}
+		if goalVeto(json.RawMessage(raw), ticket) == "" {
+			t.Error("goal already inactive before the failed turn")
+		}
+		ticket.end = nil
+		for _, changed := range []string{"null", strings.Replace(raw, ":200", ":201", 1),
+			strings.Replace(raw, `"status"`, `"objective":"replacement","status"`, 1),
+			strings.Replace(raw, status, "complete", 1), strings.Replace(raw, status, "budgetLimited", 1),
+			strings.Replace(raw, status, "usageLimited", 1), strings.Replace(raw, status, "active", 1)} {
+			if goalVeto(json.RawMessage(changed), ticket) == "" {
+				t.Errorf("changed goal allowed: %s", changed)
+			}
+		}
+		goal.TokenBudget, goal.TokensUsed = 100, 100
+		limited, _ := json.Marshal(goal)
+		if goalVeto(limited, ticket) == "" {
+			t.Error("exhausted goal budget allowed")
+		}
 	}
-	if why := goalVeto(json.RawMessage(`{"threadId":"`+rollID+`","status":"paused","updatedAt":200}`), task{id: rollID, autoPaused: true}); why != "" {
-		t.Errorf("auto-paused active goal was vetoed: %q", why)
+}
+
+func TestInterruptedGoalCancellation(t *testing.T) {
+	for _, tc := range []struct {
+		name, method, status, turnID string
+	}{
+		{"unscoped block", "thread/goal/updated", "blocked", ""},
+		{"other turn", "thread/goal/updated", "blocked", "other"},
+		{"unconfirmed pause", "thread/goal/updated", "paused", ""},
+		{"already resumed", "thread/goal/updated", "active", ""},
+		{"usage", "thread/goal/updated", "usageLimited", ""},
+		{"budget", "thread/goal/updated", "budgetLimited", ""},
+		{"completed", "thread/goal/updated", "complete", ""},
+		{"cleared", "thread/goal/cleared", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, _, _ := wireBridge(t)
+			cur := &task{id: rollID, turnID: "a", phase: checking, epoch: "live", mode: retry,
+				interruptedGoal: &threadGoal{ThreadID: rollID, Status: "blocked"}}
+			b.e.tasks[rollID] = cur
+			b.e.server(tc.method, params{ThreadID: rollID, TurnID: tc.turnID, Goal: threadGoal{Status: tc.status}}, false)
+			b.e.checked(cur, checkResult{})
+			if b.e.tasks[rollID] != nil {
+				t.Fatal("goal transition did not cancel recovery")
+			}
+		})
 	}
-	if why := goalVeto(json.RawMessage(`{"threadId":"`+rollID+`","status":"paused","updatedAt":200}`), task{id: rollID, goalBlocked: true}); why == "" {
-		t.Error("user pause after blocked goal must remain vetoed")
+}
+
+func TestGoalRecoveryDispatch(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		pause, compacting bool
+	}{
+		{"blocked", false, false}, {"automatic pause", true, false}, {"pause then compact", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, client, server := wireBridge(t)
+			b.e.check = func(*task) {}
+			var sent []request
+			b.e.dispatch = func(_ *task, r request) { sent = append(sent, r) }
+			server(`{"method":"turn/started","params":{"threadId":"` + rollID + `","turn":{"id":"a"}}}`)
+			server(`{"method":"thread/goal/updated","params":{"threadId":"` + rollID + `","turnId":"a","goal":{"threadId":"` + rollID + `","status":"blocked"}}}`)
+			fault := "HTTP 503"
+			if tc.compacting {
+				fault = "context_length_exceeded"
+			}
+			server(`{"method":"turn/completed","params":{"threadId":"` + rollID + `","turn":{"id":"a","status":"failed","error":{"message":"` + fault + `"}}}}`)
+			cur := b.e.tasks[rollID]
+			b.e.tick(cur.due)
+			if tc.pause {
+				client(`{"id":8,"method":"thread/goal/set","params":{"threadId":"` + rollID + `","origin":"automatic","status":"paused"}}`)
+				server(`{"method":"thread/goal/updated","params":{"threadId":"` + rollID + `","goal":{"threadId":"` + rollID + `","status":"paused"}}}`)
+				b.e.checked(cur, checkResult{})
+				if len(sent) != 0 {
+					t.Fatal("stale preflight dispatched during goal transition")
+				}
+				cur = b.e.tasks[rollID]
+				b.e.tick(cur.due)
+			}
+			b.e.checked(cur, checkResult{})
+			if tc.compacting {
+				if len(sent) != 1 || sent[0].Method != "thread/compact/start" {
+					t.Fatal("goal reactivated before compaction")
+				}
+				sent = nil
+				cur = b.e.tasks[rollID]
+				b.e.ack(cur, true, []byte(`{}`))
+				server(`{"method":"turn/started","params":{"threadId":"` + rollID + `","turn":{"id":"c"}}}`)
+				for _, event := range []string{"started", "completed"} {
+					server(`{"method":"item/` + event + `","params":{"threadId":"` + rollID + `","turnId":"c","item":{"type":"contextCompaction","id":"item"}}}`)
+				}
+				server(`{"method":"turn/completed","params":{"threadId":"` + rollID + `","turn":{"id":"c","status":"completed"}}}`)
+				b.e.tick(cur.due)
+				b.e.checked(cur, checkResult{})
+			}
+			if len(sent) != 1 || sent[0].Method != "thread/goal/set" {
+				t.Fatalf("expected exactly one goal activation, got %v", sent)
+			}
+			body, _ := json.Marshal(sent[0].Params)
+			if string(body) != `{"origin":"automatic","status":"active","threadId":"`+rollID+`"}` {
+				t.Fatalf("unexpected goal write %s", body)
+			}
+			// A fast server can finish the new turn before acknowledging goal/set.
+			next := b.e.tasks[rollID]
+			server(`{"method":"turn/started","params":{"threadId":"` + rollID + `","turn":{"id":"b"}}}`)
+			server(`{"method":"turn/completed","params":{"threadId":"` + rollID + `","turn":{"id":"b","status":"completed"}}}`)
+			if b.e.tasks[rollID] != next || next.acknowledged || next.interruptedGoal != nil {
+				t.Fatal("lost turn or inherited stale reactivation evidence")
+			}
+			b.e.ack(next, true, []byte(`{"goal":{"threadId":"`+rollID+`","status":"active"}}`))
+			b.e.tick(time.Now().Add(time.Minute))
+			if b.e.tasks[rollID] != nil || len(sent) != 1 {
+				t.Fatal("duplicate turn after goal activation")
+			}
+		})
 	}
-	if why := goalVeto(json.RawMessage(`{"threadId":"`+rollID+`","status":"budgetLimited","updatedAt":200}`), task{id: rollID, goalBlocked: true}); why == "" {
-		t.Error("budgetLimited goal must remain vetoed even when goalBlocked")
+}
+
+func TestGoalRecoveryRejected(t *testing.T) {
+	for _, response := range []string{"", `{}`, `{"goal":{"threadId":"other","status":"active"}}`,
+		`{"goal":{"threadId":"` + rollID + `","status":"paused"}}`} {
+		b, _, _ := wireBridge(t)
+		cur := &task{id: rollID, epoch: "live", mode: resumeGoal, phase: starting}
+		b.e.tasks[rollID] = cur
+		b.e.ack(cur, response != "", []byte(response))
+		if b.e.tasks[rollID] != nil {
+			t.Fatalf("invalid goal activation accepted: %s", response)
+		}
 	}
 }
 

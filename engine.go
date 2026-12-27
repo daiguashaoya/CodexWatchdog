@@ -18,6 +18,15 @@ type turn struct {
 	StartedAt, CompletedAt int64
 	Error                  *failure
 }
+
+// Only the exact goal revision observed at failure can be reactivated. Never
+// send its objective or budget back to the server, or include them in notices.
+type threadGoal struct {
+	ThreadID, Status, Objective              string
+	CreatedAt, UpdatedAt                     int64
+	TokenBudget, TokensUsed, TimeUsedSeconds int64
+}
+
 type params struct {
 	ThreadID, TurnID string
 	Turn             turn
@@ -30,7 +39,7 @@ type params struct {
 		ID, ParentThreadID string
 		Ephemeral          bool
 	}
-	Goal struct{ Status string }
+	Goal threadGoal
 }
 type phase int
 
@@ -43,7 +52,7 @@ const (
 
 type task struct {
 	id, turnID, epoch, item, ackID string
-	mode                           action // manual (empty), retry or compact
+	mode                           action // manual (empty), retry, compact or resumeGoal
 	phase                          phase
 	attempts                       int // recoveries dispatched for this task, for logging and preflight only
 	gotItem, acknowledged          bool
@@ -54,10 +63,10 @@ type task struct {
 	cause        action
 	// Only the original, acknowledged composer root establishes this cutoff.
 	// Automatic compactions and retries inherit it and never advance it.
-	composer    bool
-	composerAt  int64
-	goalBlocked bool // active goal was automatically marked blocked by this failing turn
-	autoPaused  bool // Desktop automatically paused the active goal on system error
+	composer         bool
+	composerAt       int64
+	interruptedGoal  *threadGoal // turn-scoped block or confirmed automatic pause
+	autoPausePending bool        // pair Desktop's automatic request with its notification
 }
 type request struct {
 	Method string
@@ -74,6 +83,9 @@ type engine struct {
 }
 
 const defaultRetryInterval = 5 * time.Second
+
+// Reactivating a goal starts its own turn. It must not be followed by turn/start.
+const resumeGoal action = "resumeGoal"
 
 var validID = regexp.MustCompile("(?i)^" + rolloutUUID + "$")
 
@@ -112,10 +124,11 @@ func (e *engine) client(method, id, goalStatus, goalOrigin string) *task {
 			return nil
 		}
 		if goalOrigin == "automatic" && goalStatus == "paused" {
-			t.autoPaused = true
+			t.autoPausePending = true
+			e.recheckGoal(t)
 			return nil
 		}
-		if t.phase == waiting || t.phase == checking || (goalStatus != "" && goalStatus != "active") {
+		if t.interruptedGoal != nil || t.phase == waiting || t.phase == checking || (goalStatus != "" && goalStatus != "active") {
 			e.stop(t, "")
 		}
 	case "turn/interrupt", "thread/compact/start", "thread/rollback", "thread/revert", "thread/archive", "thread/delete", "thread/unsubscribe", "thread/goal/clear", "thread/shellCommand", "review/start":
@@ -123,6 +136,18 @@ func (e *engine) client(method, id, goalStatus, goalOrigin string) *task {
 	}
 	return nil
 }
+
+// An automatic transition can race the read-only preflight. Retire its ticket
+// so a verdict based on the previous goal cannot dispatch a recovery.
+func (e *engine) recheckGoal(t *task) {
+	if t.phase == checking {
+		next := *t
+		next.phase = waiting
+		next.due = time.Now().Add(250 * time.Millisecond)
+		e.tasks[t.id] = &next
+	}
+}
+
 func (e *engine) live(t *task) bool {
 	if t == nil || e.tasks[t.id] != t {
 		return false
@@ -141,21 +166,32 @@ func (e *engine) ack(t *task, ok bool, result json.RawMessage) {
 		e.stop(t, "请求未获确认，已停止自动恢复")
 		return
 	}
-	if t.mode != compact {
+	switch t.mode {
+	case resumeGoal:
+		var r struct{ Goal threadGoal }
+		if json.Unmarshal(result, &r) != nil || r.Goal.ThreadID != t.id || r.Goal.Status != "active" {
+			e.stop(t, "目标未确认恢复，已停止自动续跑")
+			return
+		}
+	case compact:
+		if len(result) == 0 || string(result) == "null" {
+			e.stop(t, "压缩请求未获确认")
+			return
+		}
+	default:
 		var r struct{ Turn turn }
 		if json.Unmarshal(result, &r) != nil || r.Turn.ID == "" || (t.turnID != "" && t.turnID != r.Turn.ID) {
 			e.stop(t, "")
 			return
 		}
 		t.ackID = r.Turn.ID
-	} else if len(result) == 0 || string(result) == "null" {
-		e.stop(t, "压缩请求未获确认")
-		return
 	}
 	t.acknowledged = true
 	switch t.mode {
 	case compact:
 		e.notice(t.id, "压缩请求已受理，等待压缩完成")
+	case resumeGoal:
+		e.notice(t.id, "已恢复原目标，由 Codex 自动续跑")
 	case retry:
 		e.notice(t.id, "静默续跑请求已受理")
 	}
@@ -228,23 +264,44 @@ func (e *engine) server(method string, p params, isRequest bool) {
 	case "thread/closed", "thread/archived", "thread/deleted", "thread/reverted", "thread/goal/cleared":
 		e.stop(t, "")
 	case "thread/goal/updated":
+		if p.Goal.ThreadID == "" {
+			p.Goal.ThreadID = p.ThreadID
+		}
+		if p.Goal.ThreadID != t.id {
+			e.stop(t, "")
+			return
+		}
+		// A blocked goal may subsequently be paused by Desktop. Do not
+		// transfer recovery to a replacement goal or a changed budget.
+		if g := t.interruptedGoal; g != nil && (g.CreatedAt != p.Goal.CreatedAt ||
+			g.Objective != p.Goal.Objective || g.TokenBudget != p.Goal.TokenBudget) {
+			e.stop(t, "")
+			return
+		}
 		switch p.Goal.Status {
 		case "active":
-			t.goalBlocked = false
-			t.autoPaused = false
+			if t.interruptedGoal != nil || t.phase == waiting || t.phase == checking {
+				e.stop(t, "") // another client has already resumed the goal
+				return
+			}
+			t.autoPausePending = false
 		case "blocked":
-			// App Server transitions an active goal to "blocked" right before
-			// emitting turn/completed(failed) on upstream errors. Keep tracking
-			// the running turn so finish() can classify and recover it.
-			if t.phase == running && (p.TurnID == "" || p.TurnID == t.turnID) {
-				t.goalBlocked = true
-			} else {
+			// The server associates an error-induced block with the failed turn.
+			// An unscoped block could be a deliberate edit from another client.
+			if p.TurnID == "" || p.TurnID != t.turnID || t.checkCompact {
 				e.stop(t, "")
+				return
 			}
+			t.interruptedGoal = &p.Goal
+			e.recheckGoal(t)
 		case "paused":
-			if !t.autoPaused {
+			if !t.autoPausePending || (p.TurnID != "" && p.TurnID != t.turnID) {
 				e.stop(t, "")
+				return
 			}
+			t.autoPausePending = false
+			t.interruptedGoal = &p.Goal
+			e.recheckGoal(t)
 		default:
 			e.stop(t, "")
 		}
@@ -295,7 +352,9 @@ func (e *engine) finish(t *task, result turn) {
 			return
 		}
 		message := ""
-		if t.attempts > 0 {
+		if t.mode == resumeGoal {
+			message = "目标恢复后的首轮已完成"
+		} else if t.attempts > 0 {
 			message = "任务已恢复并完成"
 		}
 		e.stop(t, message)
@@ -371,12 +430,20 @@ func (e *engine) checked(t *task, result checkResult) {
 		count++
 	}
 	next := &task{id: t.id, mode: a, attempts: count, phase: starting, epoch: t.epoch,
-		composerAt: t.composerAt, goalBlocked: t.goalBlocked, autoPaused: t.autoPaused,
-		due: time.Now().Add(45 * time.Second)}
+		composerAt: t.composerAt,
+		due:        time.Now().Add(45 * time.Second)}
 	e.tasks[t.id] = next
 	args := map[string]any{"threadId": t.id}
 	if a == compact {
+		next.interruptedGoal = t.interruptedGoal
 		e.dispatch(next, request{"thread/compact/start", args})
+		return
+	}
+	if t.interruptedGoal != nil {
+		next.mode = resumeGoal
+		args["origin"] = "automatic"
+		args["status"] = "active"
+		e.dispatch(next, request{"thread/goal/set", args})
 		return
 	}
 	// An empty array starts a new turn without adding a userMessage to history.
@@ -391,28 +458,37 @@ type caller func(context.Context, string, any, any) error
 
 // A goal belongs to a thread, not necessarily to its latest turn. App Server
 // timestamps are Unix seconds. A tie cannot prove the goal predates the user.
-// Do not change the goal, reactivate it, or relax budget and usage limits.
+// A later independent composer turn may retry without reactivating an old goal.
 func goalVeto(raw json.RawMessage, t task) string {
+	if t.autoPausePending {
+		return "目标自动暂停尚未确认"
+	}
 	if string(raw) == "null" {
+		if t.interruptedGoal != nil {
+			return "原目标已清除"
+		}
 		return ""
 	}
-	var g struct {
-		ThreadID, Status string
-		UpdatedAt        int64
-	}
+	var g threadGoal
 	if json.Unmarshal(raw, &g) != nil || g.ThreadID != t.id || g.Status == "" {
 		return "目标状态响应无效"
+	}
+	if t.interruptedGoal != nil {
+		if g != *t.interruptedGoal || (g.Status != "blocked" && g.Status != "paused") {
+			return "原目标状态已变化"
+		}
+		if g.UpdatedAt <= 0 || (t.attempts == 0 && t.end != nil && g.UpdatedAt < t.end.StartedAt) {
+			return "无法确认目标因本轮中断"
+		}
+		if g.TokenBudget > 0 && g.TokensUsed >= g.TokenBudget {
+			return "目标已达到预算限制"
+		}
+		return ""
 	}
 	switch g.Status {
 	case "active":
 		return ""
 	case "paused", "blocked":
-		if g.Status == "blocked" && t.goalBlocked {
-			return ""
-		}
-		if g.Status == "paused" && t.autoPaused {
-			return ""
-		}
 		if g.UpdatedAt > 0 && g.UpdatedAt < t.composerAt {
 			return ""
 		}
@@ -505,7 +581,7 @@ func preflight(ctx context.Context, rpc caller, home string, t task) checkResult
 	path := strings.TrimPrefix(r.Thread.Path, "\\\\?\\")
 	root := filepath.Join(strings.TrimPrefix(home, "\\\\?\\"), "sessions")
 	rel, err := filepath.Rel(root, path)
-	if err != nil || !filepath.IsLocal(rel) || !verifyRollout(path, t.id, t.turnID, t.checkCompact, observed) {
+	if err != nil || !filepath.IsLocal(rel) || !verifyRollout(path, t.id, t.turnID, t.checkCompact, observed, t.interruptedGoal) {
 		if observed != nil {
 			return checkResult{why: "历史索引滞后，本地日志未确认最新轮次与实时事件一致"}
 		}

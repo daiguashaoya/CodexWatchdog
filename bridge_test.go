@@ -133,13 +133,13 @@ func TestTrackGoalSteerAndSubagents(t *testing.T) {
 	// Error-induced thread/goal/updated(blocked) right before turn/completed(failed) must keep tracking and schedule retry.
 	fromServer(`{"method":"thread/goal/updated","params":{"threadId":"` + rollID + `","turnId":"g1","goal":{"status":"blocked"}}}`)
 	fromServer(`{"method":"turn/completed","params":{"threadId":"` + rollID + `","turn":{"id":"g1","status":"failed","error":{"message":"unexpected status 503 Service Unavailable"}}}}`)
-	if task := b.e.tasks[rollID]; task == nil || task.phase != waiting || !task.goalBlocked {
+	if task := b.e.tasks[rollID]; task == nil || task.phase != waiting || task.interruptedGoal == nil || task.interruptedGoal.Status != "blocked" {
 		t.Fatalf("error-blocked active goal did not schedule recovery: %+v", task)
 	}
 	// Desktop's automatic pause right after failure must not cancel recovery.
 	fromDesktop(`{"id":42,"method":"thread/goal/set","params":{"threadId":"` + rollID + `","origin":"automatic","status":"paused"}}`)
 	fromServer(`{"method":"thread/goal/updated","params":{"threadId":"` + rollID + `","goal":{"status":"paused"}}}`)
-	if task := b.e.tasks[rollID]; task == nil || task.phase != waiting || !task.autoPaused {
+	if task := b.e.tasks[rollID]; task == nil || task.phase != waiting || task.interruptedGoal == nil || task.interruptedGoal.Status != "paused" {
 		t.Fatalf("automatic pause cancelled pending recovery: %+v", task)
 	}
 	// Explicit user pause must still cancel tracking.

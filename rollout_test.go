@@ -67,7 +67,7 @@ func TestRolloutVerification(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			writeRolloutTest(t, file, rollMeta+tc.rows)
-			if got := verifyRollout(file, rollID, rollTurn, tc.compacted, nil); got != tc.want {
+			if got := verifyRollout(file, rollID, rollTurn, tc.compacted, nil, nil); got != tc.want {
 				t.Fatalf("verifyRollout returned %t", got)
 			}
 		})
@@ -78,9 +78,37 @@ func TestRolloutVerification(t *testing.T) {
 		strings.Replace(rollMeta, `"vscode"`, `"vscode","parent_thread_id":"parent"`, 1),
 	} {
 		writeRolloutTest(t, file, meta+rollStart+rollFailed)
-		if verifyRollout(file, rollID, rollTurn, false, nil) {
+		if verifyRollout(file, rollID, rollTurn, false, nil, nil) {
 			t.Fatal("accepted mismatched thread or subagent")
 		}
+	}
+}
+
+func TestRolloutAutomaticPause(t *testing.T) {
+	goal := &threadGoal{ThreadID: rollID, Status: "paused", UpdatedAt: 101}
+	pause := strings.Replace(rollPaused, `"status":"paused"`, `"threadId":"`+rollID+`","status":"paused","updatedAt":101`, 1)
+	for _, tc := range []struct {
+		name, rows string
+		want       bool
+	}{
+		{"before end", pause + rollFailed, true},
+		{"after end", rollFailed + pause, true},
+		{"different revision", rollFailed + strings.Replace(pause, ":101", ":102", 1), false},
+		{"different thread", rollFailed + strings.Replace(pause, rollID, rollTurn, 1), false},
+		{"different turn", rollFailed + strings.Replace(pause, `"goal":`, `"turn_id":"other","goal":`, 1), false},
+		{"second pause", rollFailed + pause + pause, false},
+		{"interrupted", rollFailed + pause + rollAborted, false},
+		{"new turn", rollFailed + pause + strings.ReplaceAll(rollStart, rollTurn, rollID), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rows := []byte(rollStart + tc.rows)
+			if got := rolloutMatches(rows, false, rollID, rollTurn, false, nil, goal); got != tc.want {
+				t.Fatalf("rolloutMatches returned %t", got)
+			}
+			if rolloutMatches(rows, false, rollID, rollTurn, false, nil, nil) {
+				t.Fatal("accepted pause without automatic transition evidence")
+			}
+		})
 	}
 }
 

@@ -51,9 +51,7 @@ type rolloutRow struct {
 		Item        struct {
 			Type string `json:"type"`
 		} `json:"item"`
-		Goal struct {
-			Status string `json:"status"`
-		} `json:"goal"`
+		Goal threadGoal `json:"goal"`
 	} `json:"payload"`
 }
 
@@ -153,7 +151,7 @@ func rolloutSlice(file *os.File, offset, size int64) ([]byte, int64, bool) {
 // A failure is actionable only when it remains the latest terminal event.
 // This is a veto, never a source of commands. The server's runtime status,
 // turn ID and ownership are independently checked before each write.
-func verifyRollout(path, threadID, turnID string, compacted bool, observed *turn) bool {
+func verifyRollout(path, threadID, turnID string, compacted bool, observed *turn, interruptedGoal *threadGoal) bool {
 	if threadID == "" || turnID == "" || threadIDFromPath(path) != threadID ||
 		!filepath.IsAbs(path) || strings.EqualFold(filepath.Base(filepath.Dir(path)), "archived_sessions") {
 		return false
@@ -168,7 +166,7 @@ func verifyRollout(path, threadID, turnID string, compacted bool, observed *turn
 		return false
 	}
 	buf, _, whole := rolloutSlice(file, 0, before.Size())
-	if !whole || !rolloutMatches(buf, before.Size() > rolloutTail, threadID, turnID, compacted, observed) {
+	if !whole || !rolloutMatches(buf, before.Size() > rolloutTail, threadID, turnID, compacted, observed, interruptedGoal) {
 		return false
 	}
 	after, err := os.Stat(path)
@@ -178,7 +176,7 @@ func verifyRollout(path, threadID, turnID string, compacted bool, observed *turn
 // Locate the newest turn without decoding earlier runs as current events.
 // A fork can contain another thread's history. Long individual turns and
 // compactions may push their own task_started beyond the bounded tail.
-func rolloutMatches(buf []byte, truncated bool, threadID, turnID string, compacted bool, observed *turn) bool {
+func rolloutMatches(buf []byte, truncated bool, threadID, turnID string, compacted bool, observed *turn, interruptedGoal *threadGoal) bool {
 	found := false
 	for end := len(buf); end > 0; {
 		start := bytes.LastIndexByte(buf[:end-1], '\n') + 1
@@ -242,6 +240,13 @@ func rolloutMatches(buf []byte, truncated bool, threadID, turnID string, compact
 			if p.Type == "task_started" || p.Type == "task_complete" || matched {
 				return false
 			}
+			continue
+		}
+		// Desktop can persist its automatic pause just after task_complete.
+		// Allow only the single revision also seen live and confirmed by goal/get.
+		if p.Type == "thread_goal_updated" && interruptedGoal != nil && p.Goal == *interruptedGoal &&
+			p.Goal.ThreadID == threadID && (p.TurnID == "" || p.TurnID == turnID) {
+			interruptedGoal = nil
 			continue
 		}
 		// Unexpected activity after the candidate terminal event is a veto,
@@ -373,7 +378,7 @@ func (w *rolloutWatcher) scan(ctx context.Context, home string, emit func(Rollou
 			}
 			candidate = RolloutEvent{thread, row.Payload.TurnID, row.Payload.Type, rolloutError(row.Payload.Error), stamp}
 		}
-		if candidate.ErrorText != "" && rolloutIdentity(file, thread, true) && verifyRollout(path, thread, candidate.TurnID, false, nil) {
+		if candidate.ErrorText != "" && rolloutIdentity(file, thread, true) && verifyRollout(path, thread, candidate.TurnID, false, nil, nil) {
 			emit(candidate)
 		}
 		return nil

@@ -342,7 +342,7 @@ def run(exe, codex):
         Case("limit", ["100", "compact", "ok"], [failed, done, done]),
         Case("context-limit", ["ctx_limit", "compact", "ok"], [failed, done, done]),
         Case("prev-id-400", ["prev_id", "ok"], [failed, done]),
-        Case("goal-active", ["503", "prev_id", "ok"], [failed, failed, done]),
+        Case("goal-active", ["503", "prev_id", "hold"], [failed, failed, done]),
         Case("stream", ["stream", "ok"], [failed, done]),
         Case("persistent", ["503", "503", "503", "503", "503", "ok"], [failed] * 5 + [done]),
         Case("failed-compact", ["100", "401"], [failed, failed]),
@@ -372,6 +372,15 @@ def run(exe, codex):
             if case.name == "goal-active":
                 start_params["turnTrigger"] = "goal"
             case.turn = client.call("turn/start", start_params)["turn"]["id"]
+            if case.name == "goal-active":
+                # Keep the successful request in flight while we read back the goal.
+                # End the fixture explicitly so an active goal won't run forever.
+                check(client.wait(lambda: len(case.calls) >= 3, 8), "Goal retries did not reach the provider")
+                goal = client.call("thread/goal/get", {"threadId": tid})["goal"]
+                check(goal["status"] == "active" and goal["objective"] == "WD-ACTIVE-GOAL",
+                      "Conversation retried without reactivating the original goal")
+                client.call("thread/goal/set", {"threadId": tid, "origin": "user", "status": "complete"})
+                case.release.set()
             if case.name == "stopped":
                 check(case.received.wait(5), "Provider did not receive the turn to interrupt")
                 client.call("turn/interrupt", {"threadId": tid, "turnId": case.turn})
