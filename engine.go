@@ -54,11 +54,12 @@ type task struct {
 	id, turnID, epoch, item, ackID string
 	mode                           action // manual (empty), retry, compact or resumeGoal
 	phase                          phase
-	attempts                       int // recoveries dispatched for this task, for logging and preflight only
+	attempts                       int // recoveries already dispatched for this task
 	gotItem, acknowledged          bool
 	// Completion can arrive before the RPC reply.
 	end          *turn
 	due          time.Time
+	failedAt     time.Time // set only while counting down a retryable failure
 	checkCompact bool
 	cause        action
 	// Only the original, acknowledged composer root establishes this cutoff.
@@ -75,14 +76,34 @@ type request struct {
 type engine struct {
 	tasks         map[string]*task
 	ignored       map[string]struct{}
-	retryInterval time.Duration
+	retryDelay    func(int) time.Duration
+	nextRetryPoll time.Time
 	enabled       func() string // empty when paused or the tray is gone
 	notice        func(string, string)
 	check         func(*task)
 	dispatch      func(*task, request)
 }
 
-const defaultRetryInterval = 5 * time.Second
+type retryMode string
+
+const (
+	retryFixed   retryMode = "fixed"
+	retryBackoff retryMode = "backoff"
+)
+
+// attempts counts dispatched recoveries, so zero schedules the first retry.
+func (mode retryMode) delay(attempts int) time.Duration {
+	switch {
+	case mode != retryBackoff || attempts < 2:
+		return 5 * time.Second
+	case attempts < 4:
+		return 10 * time.Second
+	case attempts < 6:
+		return 30 * time.Second
+	default:
+		return time.Minute
+	}
+}
 
 // Reactivating a goal starts its own turn. It must not be followed by turn/start.
 const resumeGoal action = "resumeGoal"
@@ -383,27 +404,39 @@ func (e *engine) finish(t *task, result turn) {
 	t.mode = reason
 	t.phase = waiting
 	t.checkCompact = false
-	t.due = time.Now().Add(e.retryInterval)
+	delay := e.retryDelay(t.attempts)
+	t.failedAt = time.Now()
+	t.due = t.failedAt.Add(delay)
 	label := "上游请求失败，待核对后静默续跑"
 	if reason == compact {
 		label = "待核对后压缩上下文，成功后静默续跑"
 	}
-	e.notice(t.id, fmt.Sprintf("%s（第 %d 次，%s 后）", label, t.attempts+1, e.retryInterval))
+	e.notice(t.id, fmt.Sprintf("%s（第 %d 次，%s 后）", label, t.attempts+1, delay))
 }
 func (e *engine) tick(now time.Time) {
 	if len(e.tasks) == 0 {
 		return
 	}
 	epoch := e.enabled()
+	// Pick up tray changes while waiting, and re-read at the deadline in case
+	// the user just lengthened the interval. Time already waited still counts.
+	poll := !now.Before(e.nextRetryPoll)
+	if poll {
+		e.nextRetryPoll = now.Add(time.Second)
+	}
 	for _, t := range e.tasks {
 		if epoch == "" || t.epoch != epoch {
 			e.stop(t, "")
 			continue
 		}
+		if !t.failedAt.IsZero() && (poll || !now.Before(t.due)) {
+			t.due = t.failedAt.Add(e.retryDelay(t.attempts))
+		}
 		if t.due.IsZero() || now.Before(t.due) {
 			continue
 		}
 		if t.phase == waiting {
+			t.failedAt = time.Time{}
 			t.phase = checking
 			t.due = now.Add(25 * time.Second)
 			e.check(t)

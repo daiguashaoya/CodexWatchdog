@@ -37,13 +37,14 @@ func main() {
 	}
 	cmd := childCommand(real, args)
 	if serveStdio(args) {
-		retryInterval := defaultRetryInterval
+		mode := retryModeReader(dir)
+		retryDelay := func(attempts int) time.Duration { return mode().delay(attempts) }
 		gate := func() string { return trayEpoch(dir) }
 		approve := func() bool { return autoApproveEnabled(dir) }
 		notify := func(id, msg string) { record(dir, id, msg) }
 		hb := func(count int) { writePulse(dir, count) }
 		if os.Getenv("WATCHDOG_TEST") == "1" && filepath.Base(home) == "CODEX_HOME" && strings.HasPrefix(filepath.Base(filepath.Dir(home)), "wdlab-") && os.Getenv("CODEX_INTERNAL_ORIGINATOR_OVERRIDE") == "" {
-			retryInterval = 300 * time.Millisecond
+			retryDelay = func(int) time.Duration { return 300 * time.Millisecond }
 			gate = func() string { return "isolated" }
 			approve = func() bool { return os.Getenv("WATCHDOG_AUTO_APPROVE") != "0" }
 			notify = func(id, msg string) {
@@ -54,7 +55,7 @@ func main() {
 			}
 			hb = func(int) {}
 		}
-		err = runBridge(cmd, home, gate, approve, notify, hb, retryInterval)
+		err = runBridge(cmd, home, gate, approve, notify, hb, retryDelay)
 	} else {
 		cmd.Stdin, cmd.Stdout = os.Stdin, os.Stdout
 		err = cmd.Run()

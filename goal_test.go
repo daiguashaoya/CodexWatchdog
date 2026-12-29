@@ -181,6 +181,44 @@ func TestGoalRecoveryRejected(t *testing.T) {
 	}
 }
 
+func TestBackoffThroughCompactionAndGoalResume(t *testing.T) {
+	b, _, _ := wireBridge(t)
+	e := &b.e
+	e.retryDelay = retryBackoff.delay
+	e.check = func(*task) {}
+	var sent []string
+	e.dispatch = func(_ *task, r request) { sent = append(sent, r.Method) }
+	goal := threadGoal{ThreadID: rollID, Status: "blocked"}
+	cur := &task{id: rollID, epoch: "live", phase: running, attempts: 2, mode: compact, interruptedGoal: &goal}
+	e.tasks[rollID] = cur
+	e.finish(cur, turn{Status: "failed", Error: &failure{Message: "HTTP 503"}})
+	if cur.due.Sub(cur.failedAt) != 10*time.Second {
+		t.Fatal("failed compaction did not use backoff")
+	}
+	e.tick(cur.due)
+	e.checked(cur, checkResult{})
+	cur = e.tasks[rollID]
+	if len(sent) != 1 || sent[0] != "thread/compact/start" || cur.attempts != 3 {
+		t.Fatal("failed compaction must retry compaction only")
+	}
+	cur.gotItem = true
+	before := time.Now()
+	e.finish(cur, turn{Status: "completed"})
+	if cur.due.Before(before.Add(250*time.Millisecond)) || cur.due.After(time.Now().Add(250*time.Millisecond)) {
+		t.Fatal("successful compaction must not incur a retry delay")
+	}
+	e.tick(cur.due)
+	e.checked(cur, checkResult{})
+	cur = e.tasks[rollID]
+	if len(sent) != 2 || sent[1] != "thread/goal/set" || cur.attempts != 3 {
+		t.Fatal("post-compaction goal activation counted as another retry")
+	}
+	e.finish(cur, turn{Status: "failed", Error: &failure{Message: "HTTP 503"}})
+	if cur.due.Sub(cur.failedAt) != 10*time.Second {
+		t.Fatal("failed goal continuation lost the original task's retry count")
+	}
+}
+
 func TestComposerRootOnly(t *testing.T) {
 	for _, tc := range []struct {
 		name, origin, root string

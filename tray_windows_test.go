@@ -122,13 +122,23 @@ func TestTrayMenuFixture(t *testing.T) {
 		t.Skip("run tests/tray_menu.ps1 on an interactive desktop")
 	}
 	label := fmt.Sprintf("WD-Tray-%d", os.Getpid())
+	dir := t.TempDir()
+	var changes []retryMode
 	if err := runTray(TrayOptions{
 		Status:    func() string { return label },
 		Paused:    func() bool { return false },
 		SetPaused: func(bool) { t.Error("outside click selected Pause") },
-		Open:      func() { t.Error("outside click selected Open") },
-		Exit:      func() {},
+		RetryMode: retryModeReader(dir),
+		SetRetryMode: func(mode retryMode) error {
+			changes = append(changes, mode)
+			return setRetryMode(dir, mode)
+		},
+		Open: func() { t.Error("outside click selected Open") },
+		Exit: func() {},
 	}); err != nil {
 		t.Fatal(err)
+	}
+	if len(changes) != 2 || changes[0] != retryBackoff || changes[1] != retryFixed || retryModeReader(dir)() != retryFixed {
+		t.Fatalf("unexpected retry mode changes: %v", changes)
 	}
 }

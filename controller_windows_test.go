@@ -7,6 +7,7 @@ import (
 	"os"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestMonitorPauseAndTimer(t *testing.T) {
@@ -102,5 +103,70 @@ func TestAutoApproveControlFile(t *testing.T) {
 	setAutoApprove(dir, true)
 	if !autoApproveEnabled(dir) {
 		t.Fatal("auto-approve should be enabled after setAutoApprove(true)")
+	}
+}
+
+func TestRetryModeControlFile(t *testing.T) {
+	dir := t.TempDir()
+	tray, bridge := retryModeReader(dir), retryModeReader(dir)
+	if tray() != retryFixed || bridge() != retryFixed {
+		t.Fatal("a new installation should use fixed retries")
+	}
+	for _, mode := range []retryMode{retryBackoff, retryFixed} {
+		if err := setRetryMode(dir, mode); err != nil {
+			t.Fatal(err)
+		}
+		restarted := retryModeReader(dir)
+		if tray() != mode || bridge() != mode || restarted() != mode {
+			t.Fatalf("mode %s not applied to existing and new readers", mode)
+		}
+	}
+	if err := put(dir, "retry-mode", "unknown"); err != nil || bridge() != retryFixed {
+		t.Fatal("malformed preference must default to fixed retries")
+	}
+	if err := os.Mkdir(stateFile(dir, fmt.Sprintf("retry-mode.%d.tmp", os.Getpid())), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := setRetryMode(dir, retryBackoff); err == nil || tray() != retryFixed || bridge() != retryFixed {
+		t.Fatal("failed write reported success or changed active strategy")
+	}
+}
+
+func TestLiveRetryModeChange(t *testing.T) {
+	dir := t.TempDir()
+	mode := retryModeReader(dir)
+	b, _, _ := wireBridge(t)
+	e := &b.e
+	e.retryDelay = func(attempts int) time.Duration { return mode().delay(attempts) }
+	checks := 0
+	e.check = func(*task) { checks++ }
+	fail := func(id string, attempts int) *task {
+		cur := &task{id: id, phase: running, epoch: "live", attempts: attempts}
+		e.tasks[id] = cur
+		e.finish(cur, turn{Status: "failed", Error: &failure{Message: "HTTP 503"}})
+		return cur
+	}
+	old, fresh := fail(rollID, 6), fail(rollTurn, 0)
+	e.tick(old.failedAt.Add(4900 * time.Millisecond))
+	if err := setRetryMode(dir, retryBackoff); err != nil {
+		t.Fatal(err)
+	}
+	// A switch just before the old deadline must be observed even between polls.
+	e.tick(fresh.due)
+	if old.phase != waiting || old.due.Sub(old.failedAt) != time.Minute || fresh.phase != checking || checks != 1 {
+		t.Fatal("switching strategies did not respect the two independent attempt counts")
+	}
+	if err := setRetryMode(dir, retryFixed); err != nil {
+		t.Fatal(err)
+	}
+	e.tick(old.failedAt.Add(7 * time.Second))
+	if old.phase != checking || checks != 2 {
+		t.Fatal("time already waited was lost or preflight was duplicated")
+	}
+	e.enabled = func() string { return "" }
+	e.checked(old, checkResult{})
+	e.tick(time.Now().Add(time.Hour))
+	if len(e.tasks) != 0 || checks != 2 {
+		t.Fatal("pause did not invalidate pending retries")
 	}
 }

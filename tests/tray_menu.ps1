@@ -1,5 +1,5 @@
 # Interactive Windows smoke test. Right-click only our disposable notification
-# icon, then left-click our own blank form. Restore the pointer on exit.
+# icon, switch retry modes and click our blank form. Restore the pointer on exit.
 param([Parameter(Mandatory)][string]$TestBinary)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,System.Windows.Forms,WindowsBase
@@ -12,12 +12,42 @@ public static class TrayMenuTest {
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(long xy);
     [DllImport("user32.dll")] static extern bool GetCursorPos(out long xy);
-    public static void ClickBlank(IntPtr window, int x, int y) {
+    public static void ClickWindow(IntPtr window, int x, int y) {
         long xy = ((long)y << 32) | (uint)x, cursor;
-        if (WindowFromPoint(xy) != window) throw new Exception("Blank test area is obscured");
+        if (WindowFromPoint(xy) != window) throw new Exception("Test area is obscured");
         if (!SetCursorPos(x,y) || !GetCursorPos(out cursor) || cursor != xy || WindowFromPoint(cursor) != window)
-            throw new Exception("Cursor moved away from blank test area");
+            throw new Exception("Cursor moved away from test area");
         mouse_event(0x06, 0, 0, 0, IntPtr.Zero);
+    }
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string cls, string title);
+    [DllImport("user32.dll")] static extern IntPtr SendMessageW(IntPtr hwnd, int msg, IntPtr w, IntPtr l);
+    [DllImport("user32.dll")] static extern uint GetMenuState(IntPtr menu, uint id, uint flags);
+    [DllImport("user32.dll")] static extern bool GetMenuItemRect(IntPtr hwnd, IntPtr menu, uint index, out RECT rect);
+    [DllImport("user32.dll")] static extern uint GetMenuItemID(IntPtr menu, int index);
+    [DllImport("user32.dll")] static extern int GetMenuItemCount(IntPtr menu);
+    [StructLayout(LayoutKind.Sequential)] struct RECT { public int left, top, right, bottom; }
+    public static bool CheckRetryMenu(IntPtr owner, uint selected, uint target) {
+        IntPtr popup = IntPtr.Zero;
+        uint tid = GetWindowThreadProcessId(owner, IntPtr.Zero);
+        while ((popup = FindWindowEx(IntPtr.Zero, popup, "#32768", null)) != IntPtr.Zero) {
+            if (GetWindowThreadProcessId(popup, IntPtr.Zero) != tid) continue;
+            IntPtr menu = SendMessageW(popup, 0x01E1, IntPtr.Zero, IntPtr.Zero); // MN_GETHMENU
+            if (menu == IntPtr.Zero) return false;
+            for (uint id = 1007; id <= 1008; id++) {
+                uint state = GetMenuState(menu, id, 0);
+                if (state == uint.MaxValue || ((state & 8) != 0) != (id == selected))
+                    throw new Exception("Wrong selected retry strategy for item " + id);
+            }
+            if (target == 0) return true;
+            for (int i = 0; i < GetMenuItemCount(menu); i++) {
+                RECT r;
+                if (GetMenuItemID(menu, i) == target && GetMenuItemRect(IntPtr.Zero, menu, (uint)i, out r)) {
+                    ClickWindow(popup, (r.left + r.right)/2, (r.top + r.bottom)/2);
+                    return true;
+                }
+            }
+        }
+        return false;
     }
     [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
     [DllImport("user32.dll")] public static extern void mouse_event(int flags, int x, int y, int data, IntPtr extra);
@@ -98,7 +128,7 @@ try {
     $owner = [TrayMenuTest]::FindWindow($class, $class)
     $taskbar = [System.Windows.Automation.AutomationElement]::FromHandle([TrayMenuTest]::FindWindow('Shell_TrayWnd', $null))
     Start-Sleep -Milliseconds 500
-    foreach ($round in 1, 2) {
+    foreach ($round in 1, 2, 3, 4) {
         $icon = Find-TrayIcon $taskbar $label
         if (!$icon) { $icon = Find-OverflowIcon $label }
         if (!$icon) {
@@ -113,10 +143,18 @@ try {
         Invoke-TrayClick $icon $label 0x18 # right down + up
         Wait-ForTrayState { [TrayMenuTest]::Popup($owner) } 'Tray menu did not open'
         $hadForeground = [TrayMenuTest]::GetForegroundWindow() -eq $owner
-        $center = $blank.PointToScreen([System.Drawing.Point]::new(45, 45))
-        [TrayMenuTest]::ClickBlank($blank.Handle, $center.X, $center.Y)
-        Wait-ForTrayState { ![TrayMenuTest]::Popup($owner) } 'Tray menu survived outside click'
         if (!$hadForeground) { throw 'Tray owner did not acquire foreground' }
+        $selected = if ($round -eq 2) { 1008 } else { 1007 }
+        $target = switch ($round) { 1 { 1008 } 2 { 1007 } default { 0 } }
+        Wait-ForTrayState { [TrayMenuTest]::CheckRetryMenu($owner, $selected, $target) } 'Missing retry options'
+        if ($target) {
+            Wait-ForTrayState { ![TrayMenuTest]::Popup($owner) } 'Retry selection did not close the menu'
+            Write-Output "PASS selected retry strategy $target (round $round)"
+            continue
+        }
+        $center = $blank.PointToScreen([System.Drawing.Point]::new(45, 45))
+        [TrayMenuTest]::ClickWindow($blank.Handle, $center.X, $center.Y)
+        Wait-ForTrayState { ![TrayMenuTest]::Popup($owner) } 'Tray menu survived outside click'
         Write-Output "PASS tray menu opened and dismissed on outside click (round $round)"
     }
 } finally {

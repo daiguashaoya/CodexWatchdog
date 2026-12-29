@@ -24,6 +24,8 @@ type TrayOptions struct {
 	SetPaused      func(bool)
 	AutoApprove    func() bool
 	SetAutoApprove func(bool)
+	RetryMode      func() retryMode
+	SetRetryMode   func(retryMode) error
 	Exit           func()
 	Open           func()
 	Launch         func()
@@ -39,6 +41,8 @@ const (
 	menuStartup        = 1004
 	menuLaunch         = 1005
 	menuAutoApprove    = 1006
+	menuRetryFixed     = 1007
+	menuRetryBackoff   = 1008
 	wmDestroy          = 0x0002
 	wmTimer            = 0x0113
 	wmClose            = 0x0010
@@ -129,6 +133,7 @@ var (
 	procLoadIcon          = trayUser32.NewProc("LoadIconW")
 	procCreatePopupMenu   = trayUser32.NewProc("CreatePopupMenu")
 	procAppendMenu        = trayUser32.NewProc("AppendMenuW")
+	procCheckMenuRadio    = trayUser32.NewProc("CheckMenuRadioItem")
 	procTrackPopupMenu    = trayUser32.NewProc("TrackPopupMenu")
 	procDestroyMenu       = trayUser32.NewProc("DestroyMenu")
 	procGetCursorPos      = trayUser32.NewProc("GetCursorPos")
@@ -335,6 +340,17 @@ func (a *trayApp) showMenu() {
 		}
 		appendTrayMenu(menu, approveFlags, menuAutoApprove, "自动批准审批")
 	}
+	if a.opts.RetryMode != nil && a.opts.SetRetryMode != nil {
+		appendTrayMenu(menu, mfSeparator, 0, "")
+		appendTrayMenu(menu, mfString, menuRetryFixed, "固定重试（每 5 秒，无限次）")
+		appendTrayMenu(menu, mfString, menuRetryBackoff, "退避重试（5、10、30 秒各 2 次，之后每分钟）")
+		selected := uintptr(menuRetryFixed)
+		if a.opts.RetryMode() == retryBackoff {
+			selected = menuRetryBackoff
+		}
+		procCheckMenuRadio.Call(menu, menuRetryFixed, menuRetryBackoff, selected, 0)
+		appendTrayMenu(menu, mfSeparator, 0, "")
+	}
 	enabled, err := trayStartupEnabled(a.opts.StartupCommand)
 	flags := uint32(mfString)
 	if enabled {
@@ -371,6 +387,14 @@ func (a *trayApp) showMenu() {
 		if a.opts.AutoApprove != nil && a.opts.SetAutoApprove != nil {
 			a.opts.SetAutoApprove(!a.opts.AutoApprove())
 			a.refresh()
+		}
+	case menuRetryFixed, menuRetryBackoff:
+		mode := retryFixed
+		if command == menuRetryBackoff {
+			mode = retryBackoff
+		}
+		if a.opts.RetryMode() != mode && a.opts.SetRetryMode(mode) != nil {
+			a.notify(trayName, "无法保存重试策略，请检查状态目录的写入权限。")
 		}
 	case menuStartup:
 		if err != nil || traySetStartup(a.opts.StartupCommand, !enabled) != nil {

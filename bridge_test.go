@@ -36,7 +36,7 @@ func wireBridge(t *testing.T) (*bridge, func(string), func(string)) {
 	b := &bridge{
 		prefix: "private-", toServer: server, toUI: ui, desktop: make(map[string]*task),
 		e: engine{
-			tasks: make(map[string]*task), retryInterval: time.Second,
+			tasks: make(map[string]*task), retryDelay: retryFixed.delay,
 			enabled:  func() string { return "live" },
 			notice:   func(string, string) {},
 			dispatch: func(_ *task, r request) { t.Fatalf("unexpected dispatch of %s", r.Method) },
@@ -157,8 +157,8 @@ func TestWireAutoApprove(t *testing.T) {
 		prefix: "private-", toServer: server, toUI: ui, desktop: make(map[string]*task),
 		autoApprove: func() bool { return true },
 		e: engine{
-			tasks:         make(map[string]*task),
-			retryInterval: time.Second,
+			tasks:      make(map[string]*task),
+			retryDelay: retryFixed.delay,
 			enabled: func() string {
 				if paused {
 					return ""
@@ -207,14 +207,23 @@ func TestWireAutoApprove(t *testing.T) {
 }
 
 func TestSilentRetryUntilSuccess(t *testing.T) {
+	testSilentRetry(t, retryFixed, []int{5})
+}
+
+func TestBackoffRetryUntilSuccess(t *testing.T) {
+	testSilentRetry(t, retryBackoff, []int{5, 5, 10, 10, 30, 30, 60})
+}
+
+func testSilentRetry(t *testing.T, mode retryMode, seconds []int) {
+	t.Helper()
 	var notices []string
 	var checked, dispatched int
 	e := engine{
-		tasks:         make(map[string]*task),
-		retryInterval: defaultRetryInterval,
-		enabled:       func() string { return "live" },
-		notice:        func(_, msg string) { notices = append(notices, msg) },
-		check:         func(*task) { checked++ },
+		tasks:      make(map[string]*task),
+		retryDelay: mode.delay,
+		enabled:    func() string { return "live" },
+		notice:     func(_, msg string) { notices = append(notices, msg) },
+		check:      func(*task) { checked++ },
 		dispatch: func(_ *task, r request) {
 			body, err := json.Marshal(r.Params)
 			if err != nil || r.Method != "turn/start" || string(body) != `{"input":[],"threadId":"`+rollID+`"}` {
@@ -229,8 +238,12 @@ func TestSilentRetryUntilSuccess(t *testing.T) {
 		cur := e.tasks[rollID]
 		before := time.Now()
 		e.server("turn/completed", params{ThreadID: rollID, Turn: turn{ID: cur.turnID, Status: "failed", Error: &failure{Message: "HTTP 503"}}}, false)
-		if cur.phase != waiting || cur.due.Before(before.Add(5*time.Second)) || cur.due.After(time.Now().Add(5*time.Second)) {
-			t.Fatalf("round %d: expected a fixed five-second wait, got %v", round, cur.due.Sub(before))
+		want := time.Duration(seconds[min(round, len(seconds))-1]) * time.Second
+		if cur.phase != waiting || cur.due.Before(before.Add(want)) || cur.due.After(time.Now().Add(want)) {
+			t.Fatalf("round %d: expected %v wait, got %v", round, want, cur.due.Sub(before))
+		}
+		if got := notices[len(notices)-1]; got != fmt.Sprintf("上游请求失败，待核对后静默续跑（第 %d 次，%s 后）", round, want) {
+			t.Fatalf("unexpected retry notice: %q", got)
 		}
 		due := cur.due
 		e.tick(due.Add(-time.Nanosecond))
@@ -257,5 +270,11 @@ func TestSilentRetryUntilSuccess(t *testing.T) {
 	e.tick(time.Now().Add(time.Hour))
 	if e.tasks[rollID] != nil || checked != rounds || dispatched != rounds || notices[len(notices)-1] != "任务已恢复并完成" {
 		t.Fatalf("expected recovery completion notice, last=%q", notices[len(notices)-1])
+	}
+	e.server("turn/started", params{ThreadID: rollID, Turn: turn{ID: "new"}}, false)
+	e.server("turn/completed", params{ThreadID: rollID, Turn: turn{ID: "new", Status: "failed", Error: &failure{Message: "HTTP 503"}}}, false)
+	fresh := e.tasks[rollID]
+	if fresh.attempts != 0 || fresh.due.Sub(fresh.failedAt) != 5*time.Second {
+		t.Fatal("a new task inherited the previous backoff")
 	}
 }

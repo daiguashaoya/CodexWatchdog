@@ -19,7 +19,7 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// Control files contain only a fresh run ID / a count. Exiting the tray
+// Control files contain only a fresh run ID, counts or preferences. Exiting the tray
 // invalidates pending timers but never closes the Desktop's transport.
 func stateFile(dir, name string) string { return filepath.Join(dir, name) }
 func put(dir, name, data string) error {
@@ -146,6 +146,28 @@ func (m *monitorPulse) publishLocked() {
 func writePulse(dir string, n int) {
 	_ = put(dir, fmt.Sprintf("bridge-%d", os.Getpid()), fmt.Sprint(n))
 }
+
+// Each event loop has its own reader. A temporary Windows sharing error
+// must not shorten a pending backoff. Changing mode never resets the epoch.
+func retryModeReader(dir string) func() retryMode {
+	path := stateFile(dir, "retry-mode")
+	mode := retryFixed
+	return func() retryMode {
+		b, err := os.ReadFile(path)
+		if err == nil || os.IsNotExist(err) {
+			mode = retryFixed
+			if retryMode(strings.TrimSpace(string(b))) == retryBackoff {
+				mode = retryBackoff
+			}
+		}
+		return mode
+	}
+}
+
+func setRetryMode(dir string, mode retryMode) error {
+	return put(dir, "retry-mode", string(mode))
+}
+
 func autoApproveEnabled(dir string) bool {
 	p := stateFile(dir, "auto-approve")
 	for i := 0; i < 4; i++ {
@@ -341,6 +363,18 @@ func controller(self, dir, home string, open bool) error {
 	}
 	return runTray(TrayOptions{Status: func() string { s, _ := status(dir); return s }, Paused: monitor.paused,
 		SetPaused: monitor.setPaused,
+		RetryMode: retryModeReader(dir),
+		SetRetryMode: func(mode retryMode) error {
+			if err := setRetryMode(dir, mode); err != nil {
+				return err
+			}
+			if mode == retryBackoff {
+				record(dir, "", "已切换到退避重试，最长间隔 1 分钟")
+			} else {
+				record(dir, "", "已切换到每 5 秒重试")
+			}
+			return nil
+		},
 		AutoApprove: autoApprove.Load,
 		SetAutoApprove: func(v bool) {
 			autoApprove.Store(v)
