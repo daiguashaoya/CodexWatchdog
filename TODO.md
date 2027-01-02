@@ -12,4 +12,4 @@
 | W6 | [x] | P1 | W4 | 已将当前全部待发布修改提交为 `2beddc6` 并推送到 `origin/main`。Go 测试、静态检查、新对话/项目交接集成测试及源码构建/根目录 EXE 的 SHA-256 核对通过；推送后以 `git ls-remote` 核实远端与本地提交一致，工作区干净。输出为 Git 提交及 `origin/main`，验证细节见 `PROGRESS.md`。 |
 | W7 | [x] | P0 | W3、W5 | 识别真实 250K 报错，绕过退避和压缩，旧会话不再重试。同一项目仅交接一次，保留最近请求、原链接和权限。用 Go 回归测试及 `tests/new_thread.py`、`tests/project_handoff.py` 验证，覆盖防循环、取消和普通错误。 |
 | W8 | [x] | P1 | W7 | 同步 README 和根目录 `CodexWatchdog.exe`。运行完整 Go 测试、静态检查和差异检查，对比构建文件哈希并在隔离项目复测根目录程序。 |
-| W9 | [~] | P1 | W7、W8 | 将 250K 交接功能的源码、测试、文档和根目录 EXE 提交并推送至 `origin/main`。复核测试及构建哈希，使用 `git ls-remote` 和 `git status` 验证远端提交与本地一致且工作区干净。 |
+| W9 | [x] | P1 | W7、W8 | 250K 交接功能的源码、测试、文档和根目录 EXE 已随 `b201103` 推送至 `origin/main`。复测和构建哈希核对通过，`git ls-remote` 和 `git status` 已确认远端与本地提交一致、工作区干净。 |
