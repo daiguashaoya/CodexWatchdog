@@ -48,7 +48,7 @@ def run(exe, codex):
         prompt = "WD-CHAIN-" + str(uuid.uuid4())
         chain = [first]
         # The first two successors actually run a command. The last fails on its first request.
-        modes = [["approval", "hold-calls"], ["approval", "ctx_250k"], ["calls"]]
+        modes = [["approval", "hold-api_calls"], ["approval", "ctx_250k"], ["calls"]]
 
         def next_thread(new_id):
             index = len(chain) - 1
@@ -88,7 +88,7 @@ def run(exe, codex):
                   and contexts[-1]["active_permission_profile"]["id"] == ":workspace", "Changed permissions")
         check(all(s not in log.read_text("utf-8") for s in (prompt, "codex://", "WD-APPROVAL-PROBE")),
               "Leaked prompt or tool content into notices")
-        print("PASS 100 calls → reopen + work → 100 calls → work → 250K → immediate limit stopped", flush=True)
+        print("PASS 100 calls → reopen + work → 100 API calls → work → 250K → immediate limit stopped", flush=True)
 
 
 if __name__ == "__main__":

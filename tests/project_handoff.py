@@ -33,9 +33,10 @@ def run(exe, codex):
         for index, explicit, trigger in (
             (1, True, "ctx_250k"), (0, False, "ctx_250k"),
             (0, True, "no_compact"), (1, True, "calls"), (0, False, "no_compact"),
+            (0, True, "api_calls"), (1, False, "api_calls"),
         ):
             cwd, pid = projects[index]
-            if trigger == "calls":
+            if trigger in ("calls", "api_calls"):
                 (root / "watchdog" / "limit-mode").write_text("newThread", encoding="ascii")
             params = {"cwd": str(cwd), "modelProvider": "loopback", "model": "gpt-5.4", "permissions": ":workspace",
                       "approvalPolicy": "on-request", "approvalsReviewer": "user", "ephemeral": False}

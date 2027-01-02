@@ -29,6 +29,8 @@ def run(exe, codex):
                 ("250k-no-loop", ["ctx_250k"], "newThread", "ctx_250k"),
                 ("compact-failed", ["calls", "no_compact"], "compact", "ok"),
                 ("chosen", ["calls"], "newThread", "ok"),
+                ("api-after-retry", ["503", "api_calls"], "newThread", "ok"),
+                ("api-no-loop", ["api_calls"], "newThread", "api_calls"),
                 ("context", ["ctx_limit"], "newThread", "ok"),
                 ("before-input", ["inflate", "no_compact"], "compact", "ok"),
                 ("manual-compact", ["ok", "no_compact"], "compact", "ok"),
@@ -80,6 +82,12 @@ def run(exe, codex):
                 client.wait(lambda: False, 5.6 if outcome != "ok" else .45)
                 check(len(created) == before + 1 and len(case.calls) == len(modes) and len(new.calls) == 1,
                       f"{name}: duplicate recovery")
+                if modes[-1] == "api_calls":
+                    notices = [json.loads(line) for line in log.read_text("utf-8").splitlines()]
+                    original = [n["Message"] for n in notices if n["Session"] == tid[-8:]]
+                    check(sum("待核对后开新对话" in m for m in original) == 1
+                          and sum("静默续跑请求已受理" in m for m in original) == modes.count("503"),
+                          f"{name}: wrong recovery route for the API limit")
                 print(f"PASS {name} old={len(case.calls)} new=1 handoff={gap:.2f}s", flush=True)
             check(not mock.unexpected.is_set(), "Unexpected provider request")
             check(all(s not in log.read_text("utf-8") for s in ("WD-CASE-", "WD-NEWEST-", "codex://", "WD-OK-")),

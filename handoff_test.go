@@ -187,7 +187,7 @@ func TestChainedHandoffProgress(t *testing.T) {
 		{"search", `"type":"webSearch","query":"example"`, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			for _, message := range []string{"GPT 本会话累计调用已达 100 次上限", context250K, unsupported} {
+			for _, message := range []string{"GPT 本会话累计调用已达 100 次上限", apiCallLimit, context250K, unsupported} {
 				b, _, server := wireBridge(t)
 				e := &b.e
 				e.limitMode = func() action { return newThread }

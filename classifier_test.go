@@ -6,6 +6,7 @@ import (
 )
 
 const context250K = "当前会话上下文已达到或接近 250K 上限，请新开会话继续。此前已通过的会话不受影响，符合平台截断免计条件的短会话不计入通过率。"
+const apiCallLimit = `{"error":{"code":"invalid_request_error","message":"GPT 本会话累计 API 调用次数已达 100 次上限。多子代理并发、工具调用或重试都会分别计次，不同于助手回复轮数。跨日不清零。请新开会话继续，已有合格记录不受影响。","type":"invalid_request_error"},"status":400,"type":"error"}`
 
 func TestRecoveryClassification(t *testing.T) {
 	for _, tc := range []struct {
@@ -23,6 +24,11 @@ func TestRecoveryClassification(t *testing.T) {
 		{"The maximum number of turns is 1000", "", retry},
 		{"GPT 本会话累计调用已达 1000 次上限", "", retry},
 		{"GPT 本会话累计调用 100 次，剩余 50 次", "", retry},
+		{"GPT 本会话累计 API 调用次数已达 1000 次上限", "", retry},
+		{"GPT 本会话累计 API 调用次数已达 100 次，剩余 50 次", "", retry},
+		{"HTTP 429: 每分钟 API 调用次数已达 100 次上限", "", retry},
+		{"当前账号累计 API 调用次数已达 100 次上限", "", retry},
+		{"本会话每小时 API 调用次数已达 100 次上限", "", retry},
 		{"本站不支持图片压缩", "", retry},
 		{`{"error":{"code":"invalid_request_error","message":"本站不支持上下文压缩，请直接新开一个会话继续（此前已完成的轮次会自动保留计入通过率）","type":"invalid_request_error"},"status":400,"type":"error"}`, "", "newThread"},
 		{"HTTP 413: 本站不支持上下文压缩，请直接新开一个会话继续", "", "newThread"},
@@ -44,6 +50,11 @@ func TestRecoveryClassification(t *testing.T) {
 		{"已超过 100 轮对话上限", "", compact},
 		{"GPT 本会话累计调用已达 100 次上限", "", compact},
 		{"本会话累计调用已达到100次上限，请新建会话", "", compact},
+		{apiCallLimit, `"other"`, compact},
+		{"GPT 本会话累计API调用次数已达100次上限", `"badRequest"`, compact},
+		{"当前会话累计　aPi\t调用 次数已达到 100 次上限。请新开会话继续。", "", compact},
+		{"本对话 API 调用次数超过 100 次上限", "", compact},
+		{"本会话累计 api 调用已超过 100 次上限", "", compact},
 		{"当前会话模型已回复 100 轮，达到上限。Codex 请输入 /compact 压缩上下文后继续", `"badRequest"`, compact},
 		{"Maximum context length is 100 tokens", "", compact},
 		{"", `"contextWindowExceeded"`, compact},
@@ -53,6 +64,9 @@ func TestRecoveryClassification(t *testing.T) {
 		// Blacklisted errors must never auto-retry or auto-compact.
 		{"", "", nothing},
 		{"HTTP 401: maximum of 100 turns exceeded", "", nothing},
+		{"HTTP 403: " + apiCallLimit, "", nothing},
+		{"用户取消：" + apiCallLimit, "", nothing},
+		{apiCallLimit, `"usageLimitExceeded"`, nothing},
 		{"HTTP 402 Payment Required", "", nothing},
 		{"HTTP 403: upstream request failed", "", nothing},
 		{"HTTP 503: canceled by user", "", nothing},
@@ -72,5 +86,8 @@ func TestRecoveryClassification(t *testing.T) {
 func TestContextLimitInDetails(t *testing.T) {
 	if got := classify(&failure{Message: "HTTP 400", AdditionalDetails: context250K}); got != newThread {
 		t.Fatalf("got %q, want new thread", got)
+	}
+	if got := classify(&failure{Message: "HTTP 400", AdditionalDetails: apiCallLimit}); got != compact {
+		t.Fatalf("API call limit in details: got %q, want the configured limit handler", got)
 	}
 }

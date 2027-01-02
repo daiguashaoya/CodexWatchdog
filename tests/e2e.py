@@ -105,11 +105,14 @@ class Provider(http.server.BaseHTTPRequestHandler):
         if mode == "hold" or mode.startswith("hold-"):
             case.release.wait(35)
             mode = mode.removeprefix("hold-")
-        if mode in ("503", "429", "100", "401", "prev_id", "prev_unavailable", "ctx_limit", "calls", "no_compact", "ctx_250k"):
+        if mode in ("503", "429", "100", "401", "prev_id", "prev_unavailable", "ctx_limit",
+                    "calls", "api_calls", "no_compact", "ctx_250k"):
             message = {"503": "Upstream request failed",
                        "429": "Too many requests. Try again later.",
                        "100": "Maximum of 100 turns exceeded. Please compact and try again.",
                        "calls": "GPT 本会话累计调用已达 100 次上限，跨日不清零，重发也可能计次。请新开会话继续，已有合格记录不受影响。",
+                       "api_calls": ("GPT 本会话累计 API 调用次数已达 100 次上限。多子代理并发、工具调用或重试都会分别计次，"
+                                     "不同于助手回复轮数。跨日不清零。请新开会话继续，已有合格记录不受影响。"),
                        "no_compact": "本站不支持上下文压缩，请直接新开一个会话继续（此前已完成的轮次会自动保留计入通过率）",
                        "ctx_250k": "当前会话上下文已达到或接近 250K 上限，请新开会话继续。此前已通过的会话不受影响，符合平台截断免计条件的短会话不计入通过率。",
                        "401": "Invalid API key: unauthorized",
@@ -123,7 +126,7 @@ class Provider(http.server.BaseHTTPRequestHandler):
             if mode == "prev_unavailable":
                 payload["error"]["code"] = "upstream_request_scoped"
                 payload.update(status=400, type="error")
-            if mode in ("calls", "no_compact", "ctx_250k"):
+            if mode in ("calls", "api_calls", "no_compact", "ctx_250k"):
                 payload["error"]["code"] = "invalid_request_error"
                 payload.update(status=400, type="error")
             self.reply(code, encode(payload))

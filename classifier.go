@@ -37,7 +37,10 @@ var turnLimit = regexp.MustCompile(`(?i)(?:\b(?:max(?:imum)?|limit|exceed(?:ed|s
 // Some providers put the limit after the noun, e.g. "maximum number of
 // conversation turns (100)". Keep the number adjacent to the limit clause.
 var maxTurns = regexp.MustCompile(`(?i)\bmax(?:imum)?[ _-]+(?:number of )?(?:conversation[ _-]+)?turns?\b[\s:=(\x22-]*(?:(?:is|of|allowed is)\s+)?100\b`)
-var callLimit = regexp.MustCompile(`(?:本?会话|对话)\s*(?:累计)?调用(?:次数)?\s*(?:已达(?:到)?|已超过|达到|超过)\s*100\s*次\s*上限`)
+
+// Both "累计调用" and "累计 API 调用次数" describe a per-conversation
+// limit. Keep the scope adjacent so account and per-minute rates stay out.
+var callLimit = regexp.MustCompile(`(?i)(?:本?会话|对话)\s*(?:累计\s*)?(?:api\s*)?调用\s*(?:次数\s*)?(?:已达(?:到)?|已超过|达到|超过)\s*100\s*次\s*上限`)
 var context250KRestart = regexp.MustCompile(`当前会话上下文已达到或接近250[Kk]上限[，,。.]?请新开会话继续`)
 
 // Only explicit handoffs override the tray choice. The provider's trailing
