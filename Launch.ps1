@@ -39,6 +39,13 @@ function New-DesktopLaunchInfo($Files) {
     $info.EnvironmentVariables['WATCHDOG_CODEX_EXE'] = $Files.CLI
     $info.EnvironmentVariables['WATCHDOG_STATE'] = Join-Path $env:LOCALAPPDATA 'CodexWatchdog'
     $info.EnvironmentVariables['CODEX_CLI_PATH'] = $bridge
+    # Preserve this launch's Watchdog upstream when the paired answer adapter is enabled.
+    $adapter = Join-Path $env:LOCALAPPDATA 'FeishuCodexBridge\AnswerAdapter\FeishuCodex.exe'
+    if (([Environment]::GetEnvironmentVariable('CODEX_CLI_PATH','User') -eq $adapter) -and
+        (Test-Path -LiteralPath $adapter -PathType Leaf)) {
+        $info.EnvironmentVariables['FEISHU_CODEX_UPSTREAM'] = $bridge
+        $info.EnvironmentVariables['CODEX_CLI_PATH'] = $adapter
+    }
     $info.EnvironmentVariables.Remove('WATCHDOG_TEST')
     $info.EnvironmentVariables.Remove('CODEX_APP_SERVER_WS_URL')
     return $info

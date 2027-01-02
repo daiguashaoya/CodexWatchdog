@@ -11,21 +11,71 @@ import (
 )
 
 const (
-	rollID       = "01a2706b-199e-78a2-9818-a9c57d403ccc"
-	rollTurn     = "01a2706b-1a0f-7f13-bef7-5d5e74b8dbb8"
-	rollMeta     = `{"type":"session_meta","payload":{"id":"` + rollID + `","originator":"Codex Desktop","source":"vscode"}}` + "\n"
-	rollStart    = `{"type":"event_msg","payload":{"type":"task_started","turn_id":"` + rollTurn + `"}}` + "\n"
-	rollFailed   = `{"type":"event_msg","payload":{"type":"task_complete","turn_id":"` + rollTurn + `","error":{"message":"Upstream request failed","codex_error_info":{"http_connection_failed":{"http_status_code":503}}}}}` + "\n"
-	rollComplete = `{"type":"event_msg","payload":{"type":"task_complete","turn_id":"` + rollTurn + `","last_agent_message":null}}` + "\n"
-	rollProof    = `{"type":"event_msg","payload":{"type":"item_completed","thread_id":"` + rollID + `","turn_id":"` + rollTurn + `","item":{"type":"ContextCompaction","id":"c"}}}` + "\n"
-	rollAborted  = `{"type":"event_msg","payload":{"type":"turn_aborted","turn_id":"` + rollTurn + `"}}` + "\n"
-	rollPaused   = `{"type":"event_msg","payload":{"type":"thread_goal_updated","goal":{"status":"paused"}}}` + "\n"
+	rollID         = "01a2706b-199e-78a2-9818-a9c57d403ccc"
+	rollTurn       = "01a2706b-1a0f-7f13-bef7-5d5e74b8dbb8"
+	rollMeta       = `{"type":"session_meta","payload":{"id":"` + rollID + `","originator":"Codex Desktop","source":"vscode"}}` + "\n"
+	rollStart      = `{"type":"event_msg","payload":{"type":"task_started","turn_id":"` + rollTurn + `"}}` + "\n"
+	rollFailed     = `{"type":"event_msg","payload":{"type":"task_complete","turn_id":"` + rollTurn + `","error":{"message":"Upstream request failed","codex_error_info":{"http_connection_failed":{"http_status_code":503}}}}}` + "\n"
+	rollComplete   = `{"type":"event_msg","payload":{"type":"task_complete","turn_id":"` + rollTurn + `","last_agent_message":null}}` + "\n"
+	rollIncomplete = `{"type":"event_msg","payload":{"type":"task_complete","turn_id":"` + rollTurn +
+		`","status":"completed","last_agent_message":"The task still needs work.\nTASK_STATUS: INCOMPLETE"}}` + "\n"
+	rollProof   = `{"type":"event_msg","payload":{"type":"item_completed","thread_id":"` + rollID + `","turn_id":"` + rollTurn + `","item":{"type":"ContextCompaction","id":"c"}}}` + "\n"
+	rollAborted = `{"type":"event_msg","payload":{"type":"turn_aborted","turn_id":"` + rollTurn + `"}}` + "\n"
+	rollPaused  = `{"type":"event_msg","payload":{"type":"thread_goal_updated","goal":{"status":"paused"}}}` + "\n"
 )
 
 func writeRolloutTest(t *testing.T, path, content string) {
 	t.Helper()
 	if err := os.WriteFile(path, []byte(content), 0600); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestTaskStatusFromMessage(t *testing.T) {
+	for _, tc := range []struct {
+		name, message, want string
+	}{
+		{"final incomplete marker", "Work remains.\nTASK_STATUS: INCOMPLETE\n", taskStatusIncomplete},
+		{"windows line endings", "Work remains.\r\nTASK_STATUS: INCOMPLETE\r\n", taskStatusIncomplete},
+		{"complete marker", "TASK_STATUS: COMPLETE", ""},
+		{"blocked marker", "TASK_STATUS: BLOCKED", ""},
+		{"marker is not final", "TASK_STATUS: INCOMPLETE\nMore text", ""},
+		{"marker in code block", "```\nTASK_STATUS: INCOMPLETE\n```", ""},
+		{"embedded marker", "Quoted TASK_STATUS: INCOMPLETE", ""},
+		{"wrong capitalization", "TASK_STATUS: incomplete", ""},
+		{"extra spaces", "TASK_STATUS: INCOMPLETE ", ""},
+		{"empty answer", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := taskStatusFromMessage(tc.message); got != tc.want {
+				t.Fatalf("got %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRolloutIncompleteVerification(t *testing.T) {
+	for _, tc := range []struct {
+		name, rows string
+		want       bool
+	}{
+		{"explicit final marker", rollStart + rollIncomplete, true},
+		{"complete without marker", rollStart + rollComplete, false},
+		{"failed turn", rollStart + rollFailed, false},
+		{"new turn after marker", rollStart + rollIncomplete + strings.ReplaceAll(rollStart, rollTurn, rollID), false},
+		{"user message after marker", rollStart + rollIncomplete + `{"type":"event_msg","payload":{"type":"user_message"}}` + "\n", false},
+		{"non-final marker", rollStart + strings.Replace(rollIncomplete, `INCOMPLETE"`, `INCOMPLETE\nMore work."`, 1), false},
+		{"wrong marker", rollStart + strings.Replace(rollIncomplete, "INCOMPLETE", "BLOCKED", 1), false},
+		{"wrong turn", rollStart + strings.ReplaceAll(rollIncomplete, rollTurn, rollID), false},
+		{"unexpected terminal status", rollStart + strings.Replace(rollIncomplete, `"completed"`, `"failed"`, 1), false},
+		{"terminal error", rollStart + strings.Replace(rollIncomplete, `"status":"completed"`, `"status":"completed","error":{"message":"HTTP 503"}`, 1), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := rolloutMatchesStatus([]byte(tc.rows), false, rollID, rollTurn, false,
+				taskStatusIncomplete, nil, nil); got != tc.want {
+				t.Fatalf("rolloutMatchesStatus returned %t, want %t", got, tc.want)
+			}
+		})
 	}
 }
 
@@ -81,6 +131,38 @@ func TestRolloutVerification(t *testing.T) {
 		if verifyRollout(file, rollID, rollTurn, false, nil, nil) {
 			t.Fatal("accepted mismatched thread or subagent")
 		}
+	}
+}
+
+func TestRolloutObserverIncomplete(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "sessions", "2026", "12", "13")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, rollID+".jsonl")
+	now := time.Now()
+	w := rolloutWatcher{started: now.Add(-time.Second)}
+	var events []RolloutEvent
+	scan := func() { w.scan(context.Background(), root, func(e RolloutEvent) { events = append(events, e) }) }
+	writeRolloutTest(t, path, rollMeta+rollStart)
+	scan()
+	row := strings.Replace(rollIncomplete, `{"type"`, `{"timestamp":"`+now.Format(time.RFC3339Nano)+`","type"`, 1)
+	file, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = file.WriteString(row); err != nil {
+		t.Fatal(err)
+	}
+	if err = file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	scan()
+	scan()
+	if len(events) != 1 || events[0].ThreadID != rollID || events[0].TurnID != rollTurn ||
+		events[0].Kind != "task_complete" || events[0].TaskStatus != taskStatusIncomplete || events[0].ErrorText != "" {
+		t.Fatalf("unexpected events: %+v", events)
 	}
 }
 

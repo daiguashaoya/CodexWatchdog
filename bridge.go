@@ -74,6 +74,7 @@ type bridge struct {
 	server       chan []byte
 	queries      chan *query
 	checked      chan verdict
+	rollouts     chan RolloutEvent
 	private      map[string]pending
 	desktop      map[string]*task
 	toServer     io.WriteCloser
@@ -310,6 +311,8 @@ func (b *bridge) loop(hb func(int)) {
 				}
 			}
 			b.e.checked(v.t, v.result)
+		case event := <-b.rollouts:
+			b.e.rollout(event)
 		case now := <-tick.C:
 			b.e.tick(now)
 		case <-heartbeat.C:
@@ -349,10 +352,16 @@ func runBridge(cmd *exec.Cmd, home string, enabled func() string, autoApprove fu
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	b := &bridge{ctx: ctx, cancel: cancel, home: home, prefix: "watchdog-" + randomID() + "-", client: make(chan []byte, 8), server: make(chan []byte, 8), queries: make(chan *query), checked: make(chan verdict),
-		private: make(map[string]pending), desktop: make(map[string]*task), toServer: in, toUI: os.Stdout, autoApprove: autoApprove}
+		rollouts: make(chan RolloutEvent), private: make(map[string]pending), desktop: make(map[string]*task), toServer: in, toUI: os.Stdout, autoApprove: autoApprove}
 	b.e = engine{tasks: make(map[string]*task), retryDelay: retryDelay, enabled: enabled, notice: notice, check: b.startCheck, dispatch: func(t *task, r request) { b.send(r, pending{task: t}) }}
 	go stream(ctx, os.Stdin, b.client)
 	go stream(ctx, out, b.server)
+	go observeBridgeRollouts(ctx, home, func(event RolloutEvent) {
+		select {
+		case b.rollouts <- event:
+		case <-ctx.Done():
+		}
+	})
 	b.loop(hb)
 	// Desktop closed its pipe. Let the real server drain and exit on EOF.
 	_, _ = io.Copy(io.Discard, out)

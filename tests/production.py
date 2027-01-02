@@ -114,6 +114,12 @@ def run(exe, codex):
             check(all(x not in first_log for x in ("WD-CASE-", "WD-SUMMARY-", "WD-OK-", "127.0.0.1",
                                                      "Upstream request failed", "Maximum of 100 turns")),
                   "Unexpected request content in the local notification log")
+            incomplete = Case("incomplete-status", ["incomplete", "ok"], ["completed", "completed"])
+            incomplete_id = start(client, root, incomplete)
+            check(client.wait(lambda: len(incomplete.completed) == 2, 15),
+                  "Final INCOMPLETE status did not trigger a silent continuation")
+            check(client.wait(lambda: heart.read_text("ascii") == "0", 4),
+                  "Incomplete-status continuation remained active")
             persistent = Case("persistent", ["503", "429", "503", "503", "503", "ok"],
                               ["failed"] * 5 + ["completed"])
             persistent_id = start(client, root, persistent)
@@ -122,7 +128,7 @@ def run(exe, codex):
                 raise AssertionError(f"Retry cycle timed out after {len(persistent.calls)} HTTP calls. "
                                      f"Last notices: {notices[-4:]}. Active: {heart.read_text('ascii')}")
             check(client.wait(lambda: heart.read_text("ascii") == "0", 4), "Still retrying after recovery")
-            for tid, case in zip([*ids, persistent_id], [*cases, persistent]):
+            for tid, case in zip([*ids, incomplete_id, persistent_id], [*cases, incomplete, persistent]):
                 turns = client.call("thread/turns/list", {
                     "threadId": tid, "itemsView": "full", "sortDirection": "asc",
                 })["data"]
@@ -139,7 +145,7 @@ def run(exe, codex):
             check(stale_id[-8:] in log.read_text("utf-8"), "Stale-heartbeat retry never scheduled")
         client.wait(lambda: False, 5.7)
         check(not mock.unexpected.is_set(), "Unexpected endpoint, thread or authorization header")
-        for case in [paused, offline, *cases, persistent, stale]:
+        for case in [paused, offline, *cases, incomplete, persistent, stale]:
             verify(case, retry_interval=5)
         print("PASS fixed 5s retries, silent history, pending retry invalidation, heartbeats, redacted events")
 

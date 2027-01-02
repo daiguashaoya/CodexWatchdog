@@ -116,7 +116,12 @@ class Provider(http.server.BaseHTTPRequestHandler):
             return
         rid = "resp_" + uuid.uuid4().hex
         mid = "msg_" + uuid.uuid4().hex
-        answer = ("WD-SUMMARY-" if mode == "compact" else "WD-OK-") + case.name
+        if mode == "compact":
+            answer = "WD-SUMMARY-" + case.name
+        elif mode == "incomplete":
+            answer = "The task still needs work.\nTASK_STATUS: INCOMPLETE"
+        else:
+            answer = "WD-OK-" + case.name
         item = {"type": "message", "role": "assistant", "id": mid, "status": "completed",
                 "content": [{"type": "output_text", "text": answer, "annotations": []}]}
         events = [
@@ -301,7 +306,7 @@ def verify(case, retry_interval=.3):
     continuations = [i for i, tid in enumerate(starts) if tid not in manual and tid not in compactions]
     expected = {"upstream": [1], "stream": [1], "limit": [2], "context-limit": [2], "prev-id-400": [1],
                 "goal-active": [1, 2], "persistent": [1, 2, 3, 4, 5], "compact-503": [6],
-                "repeat-limit": [2, 4, 6, 8], "approval-retry": [1]}.get(case.name, [])
+                "repeat-limit": [2, 4, 6, 8], "approval-retry": [1], "incomplete-status": [1]}.get(case.name, [])
     check(continuations == expected, f"{case.name}: unexpected continuation(s) {continuations}")
     # A tool approval adds one extra provider call inside the first turn.
     calls = [r for r in case.calls if r.mode != "approval"]

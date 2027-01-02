@@ -52,16 +52,17 @@ const (
 
 type task struct {
 	id, turnID, epoch, item, ackID string
-	mode                           action // manual (empty), retry, compact or resumeGoal
+	mode                           action // manual (empty), retry, compact, resumeGoal or resumeIncomplete
 	phase                          phase
 	attempts                       int // recoveries already dispatched for this task
 	gotItem, acknowledged          bool
 	// Completion can arrive before the RPC reply.
-	end          *turn
-	due          time.Time
-	failedAt     time.Time // set only while counting down a retryable failure
-	checkCompact bool
-	cause        action
+	end                *turn
+	due                time.Time
+	failedAt           time.Time // set only while counting down a retryable failure
+	checkCompact       bool
+	cause              action
+	reportedTaskStatus string
 	// Only the original, acknowledged composer root establishes this cutoff.
 	// Automatic compactions and retries inherit it and never advance it.
 	composer         bool
@@ -69,12 +70,18 @@ type task struct {
 	interruptedGoal  *threadGoal // turn-scoped block or confirmed automatic pause
 	autoPausePending bool        // pair Desktop's automatic request with its notification
 }
+type completedTask struct {
+	task      *task
+	turn      turn
+	expiresAt time.Time
+}
 type request struct {
 	Method string
 	Params any
 }
 type engine struct {
 	tasks         map[string]*task
+	completed     map[string]completedTask
 	ignored       map[string]struct{}
 	retryDelay    func(int) time.Duration
 	nextRetryPoll time.Time
@@ -107,6 +114,7 @@ func (mode retryMode) delay(attempts int) time.Duration {
 
 // Reactivating a goal starts its own turn. It must not be followed by turn/start.
 const resumeGoal action = "resumeGoal"
+const resumeIncomplete action = "resumeIncomplete"
 
 var validID = regexp.MustCompile("(?i)^" + rolloutUUID + "$")
 
@@ -128,6 +136,7 @@ func (e *engine) client(method, id, goalStatus, goalOrigin string) *task {
 	}
 	switch method {
 	case "turn/start":
+		delete(e.completed, id)
 		e.stop(e.tasks[id], "")
 		epoch := e.enabled()
 		if epoch != "" {
@@ -136,10 +145,12 @@ func (e *engine) client(method, id, goalStatus, goalOrigin string) *task {
 			return t
 		}
 	case "turn/steer", "thread/settings/update", "thread/inject_items":
+		delete(e.completed, id)
 		if t := e.tasks[id]; t != nil && (t.phase == waiting || t.phase == checking) {
 			e.stop(t, "")
 		}
 	case "thread/goal/set":
+		delete(e.completed, id)
 		t := e.tasks[id]
 		if t == nil {
 			return nil
@@ -153,6 +164,7 @@ func (e *engine) client(method, id, goalStatus, goalOrigin string) *task {
 			e.stop(t, "")
 		}
 	case "turn/interrupt", "thread/compact/start", "thread/rollback", "thread/revert", "thread/archive", "thread/delete", "thread/unsubscribe", "thread/goal/clear", "thread/shellCommand", "review/start":
+		delete(e.completed, id)
 		e.stop(e.tasks[id], "")
 	}
 	return nil
@@ -224,6 +236,9 @@ func (e *engine) onTurnStarted(p params) {
 	if !validID.MatchString(p.ThreadID) || p.Turn.ID == "" {
 		return
 	}
+	if prior, ok := e.completed[p.ThreadID]; ok && prior.turn.ID != p.Turn.ID {
+		delete(e.completed, p.ThreadID)
+	}
 	if t := e.tasks[p.ThreadID]; t != nil {
 		if t.phase == running && p.Turn.ID == t.turnID {
 			return
@@ -264,6 +279,11 @@ func (e *engine) server(method string, p params, isRequest bool) {
 	}
 	if !isRequest && (method == "thread/closed" || method == "thread/archived" || method == "thread/deleted") {
 		delete(e.ignored, p.ThreadID)
+		delete(e.completed, p.ThreadID)
+	}
+	if isRequest || method == "thread/goal/cleared" ||
+		method == "thread/reverted" || method == "thread/archived" || method == "thread/deleted" {
+		delete(e.completed, p.ThreadID)
 	}
 	if !isRequest && method == "turn/started" {
 		e.onTurnStarted(p)
@@ -372,6 +392,10 @@ func (e *engine) finish(t *task, result turn) {
 			t.due = time.Now().Add(250 * time.Millisecond)
 			return
 		}
+		if t.reportedTaskStatus == taskStatusIncomplete {
+			e.scheduleIncomplete(t, result)
+			return
+		}
 		message := ""
 		if t.mode == resumeGoal {
 			message = "目标恢复后的首轮已完成"
@@ -379,6 +403,11 @@ func (e *engine) finish(t *task, result turn) {
 			message = "任务已恢复并完成"
 		}
 		e.stop(t, message)
+		if e.completed == nil {
+			e.completed = make(map[string]completedTask)
+		}
+		snapshot := *t
+		e.completed[t.id] = completedTask{task: &snapshot, turn: result, expiresAt: time.Now().Add(2 * time.Minute)}
 		return
 	}
 	if result.Status != "failed" || result.Error == nil {
@@ -413,7 +442,50 @@ func (e *engine) finish(t *task, result turn) {
 	}
 	e.notice(t.id, fmt.Sprintf("%s（第 %d 次，%s 后）", label, t.attempts+1, delay))
 }
+func (e *engine) scheduleIncomplete(t *task, result turn) {
+	if t.composer && t.mode == nothing && result.RootTurnID == t.turnID && result.StartedAt > 0 {
+		t.composerAt = result.StartedAt
+	}
+	t.end = &result
+	t.mode = resumeIncomplete
+	t.phase = waiting
+	t.checkCompact = false
+	t.failedAt = time.Now()
+	delay := e.retryDelay(t.attempts)
+	t.due = t.failedAt.Add(delay)
+	e.notice(t.id, fmt.Sprintf("任务标记为 INCOMPLETE，待核对后静默续跑（第 %d 次，%s 后）", t.attempts+1, delay))
+}
+func (e *engine) rollout(ev RolloutEvent) {
+	if !validID.MatchString(ev.ThreadID) || ev.TurnID == "" ||
+		ev.TaskStatus != taskStatusIncomplete || ev.Kind != "task_complete" {
+		return
+	}
+	if t := e.tasks[ev.ThreadID]; t != nil {
+		if t.turnID == ev.TurnID && t.phase == running {
+			t.reportedTaskStatus = taskStatusIncomplete
+		}
+		return
+	}
+	completed, ok := e.completed[ev.ThreadID]
+	if !ok || completed.turn.ID != ev.TurnID {
+		return
+	}
+	delete(e.completed, ev.ThreadID)
+	if e.enabled() == "" || e.enabled() != completed.task.epoch || e.tasks[ev.ThreadID] != nil {
+		return
+	}
+	next := *completed.task
+	next.reportedTaskStatus = taskStatusIncomplete
+	next.end = &completed.turn
+	e.tasks[ev.ThreadID] = &next
+	e.scheduleIncomplete(&next, completed.turn)
+}
 func (e *engine) tick(now time.Time) {
+	for id, completed := range e.completed {
+		if !now.Before(completed.expiresAt) {
+			delete(e.completed, id)
+		}
+	}
 	if len(e.tasks) == 0 {
 		return
 	}
@@ -587,10 +659,13 @@ func preflight(ctx context.Context, rpc caller, home string, t task) checkResult
 		return checkResult{why: "无法核对手动任务的开始时间或来源"}
 	}
 	expected := "systemError"
-	if t.checkCompact {
+	if t.checkCompact || t.mode == resumeIncomplete {
 		expected = "idle"
 		if last.Status != "completed" || last.Error != nil {
-			return checkResult{why: "压缩未成功"}
+			if t.checkCompact {
+				return checkResult{why: "压缩未成功"}
+			}
+			return checkResult{why: "标记的未完成轮次状态已变化"}
 		}
 	} else if last.Status != "failed" || t.cause == nothing || classify(last.Error) != t.cause {
 		return checkResult{why: "失败状态已变化"}
@@ -614,7 +689,14 @@ func preflight(ctx context.Context, rpc caller, home string, t task) checkResult
 	path := strings.TrimPrefix(r.Thread.Path, "\\\\?\\")
 	root := filepath.Join(strings.TrimPrefix(home, "\\\\?\\"), "sessions")
 	rel, err := filepath.Rel(root, path)
-	if err != nil || !filepath.IsLocal(rel) || !verifyRollout(path, t.id, t.turnID, t.checkCompact, observed, t.interruptedGoal) {
+	if err != nil || !filepath.IsLocal(rel) {
+		return checkResult{why: "本地日志路径无法核对"}
+	}
+	if t.mode == resumeIncomplete {
+		if !verifyRolloutTaskStatus(path, t.id, t.turnID, taskStatusIncomplete, observed) {
+			return checkResult{why: "本地日志未确认该轮的 INCOMPLETE 标记"}
+		}
+	} else if !verifyRollout(path, t.id, t.turnID, t.checkCompact, observed, t.interruptedGoal) {
 		if observed != nil {
 			return checkResult{why: "历史索引滞后，本地日志未确认最新轮次与实时事件一致"}
 		}

@@ -29,30 +29,46 @@ func threadIDFromPath(path string) string {
 	return strings.ToLower(match[1])
 }
 
-// ErrorText is for local classification only. Never log it or the JSONL row.
+const taskStatusIncomplete = "INCOMPLETE"
+
+// ErrorText and TaskStatus are interpreted locally. Never log the reply or its
+// full session row.
 type RolloutEvent struct {
-	ThreadID, TurnID, Kind, ErrorText string
-	Time                              time.Time
+	ThreadID, TurnID, Kind, ErrorText, TaskStatus string
+	Time                                          time.Time
 }
 
 type rolloutRow struct {
 	Timestamp string `json:"timestamp"`
 	Type      string `json:"type"`
 	Payload   struct {
-		Type        string          `json:"type"`
-		TurnID      string          `json:"turn_id"`
-		RootTurnID  string          `json:"root_turn_id"`
-		StartedAt   int64           `json:"started_at"`
-		CompletedAt int64           `json:"completed_at"`
-		ThreadID    string          `json:"thread_id"`
-		ThreadCamel string          `json:"threadId"`
-		Error       json.RawMessage `json:"error"`
-		Status      json.RawMessage `json:"status"`
-		Item        struct {
+		Type             string          `json:"type"`
+		TurnID           string          `json:"turn_id"`
+		RootTurnID       string          `json:"root_turn_id"`
+		StartedAt        int64           `json:"started_at"`
+		CompletedAt      int64           `json:"completed_at"`
+		ThreadID         string          `json:"thread_id"`
+		ThreadCamel      string          `json:"threadId"`
+		Error            json.RawMessage `json:"error"`
+		Status           json.RawMessage `json:"status"`
+		LastAgentMessage string          `json:"last_agent_message"`
+		Item             struct {
 			Type string `json:"type"`
 		} `json:"item"`
 		Goal threadGoal `json:"goal"`
 	} `json:"payload"`
+}
+
+func taskStatusFromMessage(message string) string {
+	message = strings.TrimRight(message, "\r\n")
+	line := message
+	if index := strings.LastIndexAny(message, "\r\n"); index >= 0 {
+		line = message[index+1:]
+	}
+	if line == "TASK_STATUS: "+taskStatusIncomplete {
+		return taskStatusIncomplete
+	}
+	return ""
 }
 
 func rolloutError(raw json.RawMessage) string {
@@ -152,6 +168,17 @@ func rolloutSlice(file *os.File, offset, size int64) ([]byte, int64, bool) {
 // This is a veto, never a source of commands. The server's runtime status,
 // turn ID and ownership are independently checked before each write.
 func verifyRollout(path, threadID, turnID string, compacted bool, observed *turn, interruptedGoal *threadGoal) bool {
+	return verifyRolloutStatus(path, threadID, turnID, compacted, "", observed, interruptedGoal)
+}
+
+func verifyRolloutTaskStatus(path, threadID, turnID, status string, observed *turn) bool {
+	if status != taskStatusIncomplete {
+		return false
+	}
+	return verifyRolloutStatus(path, threadID, turnID, false, status, observed, nil)
+}
+
+func verifyRolloutStatus(path, threadID, turnID string, compacted bool, requiredTaskStatus string, observed *turn, interruptedGoal *threadGoal) bool {
 	if threadID == "" || turnID == "" || threadIDFromPath(path) != threadID ||
 		!filepath.IsAbs(path) || strings.EqualFold(filepath.Base(filepath.Dir(path)), "archived_sessions") {
 		return false
@@ -166,7 +193,8 @@ func verifyRollout(path, threadID, turnID string, compacted bool, observed *turn
 		return false
 	}
 	buf, _, whole := rolloutSlice(file, 0, before.Size())
-	if !whole || !rolloutMatches(buf, before.Size() > rolloutTail, threadID, turnID, compacted, observed, interruptedGoal) {
+	if !whole || !rolloutMatchesStatus(buf, before.Size() > rolloutTail, threadID, turnID,
+		compacted, requiredTaskStatus, observed, interruptedGoal) {
 		return false
 	}
 	after, err := os.Stat(path)
@@ -177,6 +205,11 @@ func verifyRollout(path, threadID, turnID string, compacted bool, observed *turn
 // A fork can contain another thread's history. Long individual turns and
 // compactions may push their own task_started beyond the bounded tail.
 func rolloutMatches(buf []byte, truncated bool, threadID, turnID string, compacted bool, observed *turn, interruptedGoal *threadGoal) bool {
+	return rolloutMatchesStatus(buf, truncated, threadID, turnID, compacted, "", observed, interruptedGoal)
+}
+
+func rolloutMatchesStatus(buf []byte, truncated bool, threadID, turnID string, compacted bool,
+	requiredTaskStatus string, observed *turn, interruptedGoal *threadGoal) bool {
 	found := false
 	for end := len(buf); end > 0; {
 		start := bytes.LastIndexByte(buf[:end-1], '\n') + 1
@@ -292,7 +325,11 @@ func rolloutMatches(buf []byte, truncated bool, threadID, turnID string, compact
 				if p.RootTurnID != observed.RootTurnID || p.StartedAt != observed.StartedAt || p.CompletedAt != observed.CompletedAt {
 					return false
 				}
-				if !compacted {
+				if requiredTaskStatus != "" {
+					if observed.Error != nil || observed.Status != "completed" {
+						return false
+					}
+				} else if !compacted {
 					var saved struct{ Message string }
 					if observed.Error == nil || json.Unmarshal(p.Error, &saved) != nil ||
 						saved.Message == "" || saved.Message != observed.Error.Message {
@@ -300,7 +337,11 @@ func rolloutMatches(buf []byte, truncated bool, threadID, turnID string, compact
 					}
 				}
 			}
-			if compacted {
+			if requiredTaskStatus != "" {
+				matched = !compacted && (len(p.Error) == 0 || string(p.Error) == "null") &&
+					(len(p.Status) == 0 || string(p.Status) == `"completed"`) &&
+					taskStatusFromMessage(p.LastAgentMessage) == requiredTaskStatus
+			} else if compacted {
 				matched = proof && (len(p.Error) == 0 || string(p.Error) == "null") && (len(p.Status) == 0 || string(p.Status) == `"completed"`)
 			} else {
 				matched = rolloutError(p.Error) != "" && (len(p.Status) == 0 || string(p.Status) == `"failed"`)
@@ -314,8 +355,9 @@ func rolloutMatches(buf []byte, truncated bool, threadID, turnID string, compact
 }
 
 type rolloutWatcher struct {
-	started time.Time
-	offsets map[string]int64
+	started         time.Time
+	offsets         map[string]int64
+	allowNonDesktop bool
 }
 
 // Like the upstream scanner, baseline existing files at EOF and retain byte
@@ -376,9 +418,20 @@ func (w *rolloutWatcher) scan(ctx context.Context, home string, emit func(Rollou
 			if err != nil || stamp.Before(w.started) || stamp.After(time.Now().Add(time.Minute)) {
 				continue
 			}
-			candidate = RolloutEvent{thread, row.Payload.TurnID, row.Payload.Type, rolloutError(row.Payload.Error), stamp}
+			candidate = RolloutEvent{
+				ThreadID: thread, TurnID: row.Payload.TurnID, Kind: row.Payload.Type,
+				ErrorText: rolloutError(row.Payload.Error), Time: stamp,
+				TaskStatus: taskStatusFromMessage(row.Payload.LastAgentMessage),
+			}
 		}
-		if candidate.ErrorText != "" && rolloutIdentity(file, thread, true) && verifyRollout(path, thread, candidate.TurnID, false, nil, nil) {
+		if !rolloutIdentity(file, thread, !w.allowNonDesktop) {
+			return nil
+		}
+		if candidate.TaskStatus == taskStatusIncomplete &&
+			verifyRolloutTaskStatus(path, thread, candidate.TurnID, taskStatusIncomplete, nil) {
+			emit(candidate)
+		} else if candidate.ErrorText != "" &&
+			verifyRollout(path, thread, candidate.TurnID, false, nil, nil) {
 			emit(candidate)
 		}
 		return nil
@@ -387,12 +440,20 @@ func (w *rolloutWatcher) scan(ctx context.Context, home string, emit func(Rollou
 }
 
 func observeRollouts(ctx context.Context, home string, emit func(RolloutEvent)) {
+	observeRolloutsWithInterval(ctx, home, true, 4*time.Second, emit)
+}
+
+func observeBridgeRollouts(ctx context.Context, home string, emit func(RolloutEvent)) {
+	observeRolloutsWithInterval(ctx, home, false, time.Second, emit)
+}
+
+func observeRolloutsWithInterval(ctx context.Context, home string, desktopOnly bool, interval time.Duration, emit func(RolloutEvent)) {
 	if home == "" {
 		return
 	}
-	w := rolloutWatcher{started: time.Now()}
+	w := rolloutWatcher{started: time.Now(), allowNonDesktop: !desktopOnly}
 	w.scan(ctx, home, emit)
-	ticker := time.NewTicker(4 * time.Second)
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
 		select {

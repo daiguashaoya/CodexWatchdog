@@ -45,6 +45,7 @@ Codex Watchdog 在本机跟踪由它启动的 Codex Desktop。遇到可恢复的
 
 - 仅处理经本机桥接观察到、已明确失败的持久化主会话。普通对话通过 `turn/start` 和空数组 `input: []` 在原会话启动新轮次，沿用现有上下文。聊天记录中不会新增“继续”或空白用户消息。原失败轮次仍会保留。
 - 若 App Server 将 Goal 标记为本轮阻塞，或 Desktop 发出自动暂停请求并收到对应的状态更新，Watchdog 会核对当前目标与中断时的记录。核对通过后只调用一次 `thread/goal/set`，指定 `origin: automatic` 和 `status: active`。由 Codex 调度目标续轮，Watchdog 不再额外发送 `turn/start`。目标已变化、用量或预算受限、状态无法确认时停止恢复。
+- 若一轮正常结束且最终回复末尾一行恰为 `TASK_STATUS: INCOMPLETE`，Watchdog 会核对同一轮的成功终态、本地会话日志和会话空闲状态，再按当前重试间隔静默开始下一轮。`COMPLETE`、`BLOCKED`、非末尾标记、失败轮次以及用户已开始的新轮次都不会触发这项续跑。该规则独立于上游故障重试，不改变其判断和策略。
 - 每个会话独立计时。收到可重试的失败结果后，按所选策略等待，核对状态后再发起下一次请求，直到成功或取消。新任务从第 1 次重试开始。任务仍在运行时不会重复发送。实际请求间隔还包括 Codex 或提供商内部重试、请求耗时和状态核对时间。
 - 用户主动取消、鉴权错误（401/403）、余额或配额耗尽（402/quota/billing）、安全或策略违规、沙箱错误和模型不存在时停止恢复。其他上游故障、断流、超时、临时限流（429）、5xx 以及上游或代理返回的 400 错误（如 `previous_response_id` 兼容报错）均自动重试。
 - 对 100 turns 限制以及上下文/token 窗口超长（如 `contextWindowExceeded`、`context_length_exceeded`、HTTP 413、上下文过长提示），先调用 [App Server 的 thread/compact/start](https://learn.chatgpt.com/docs/app-server#trigger-thread-compaction)。接口会立即返回。Watchdog 还会等待同一轮的压缩开始、压缩完成和轮次成功事件，并核对本地会话记录。若压缩遇到可重试故障，按同一任务的重试次数和所选策略等待，只重试压缩。压缩成功并通过核对后立即静默续跑，不额外占用一次重试。
