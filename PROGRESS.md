@@ -2,7 +2,7 @@
 
 ## 100 次 API 调用上限
 
-- `main` 从 `e0b2b26` 开始 W14。W14、W15 验收通过，W16 正在同步到 `origin/main`。同步前远端与本地均为 `e0b2b26`。
+- `main` 的 W14 至 W16 已验收。修复从 `e0b2b26` 快进推送到 `2593a4f`。推送后通过 `git ls-remote origin refs/heads/main` 核实远端、本地 `HEAD` 和 `origin/main` 均为 `2593a4f017635ea0da8fe3418f126b37a6fbc2b7`。根目录 EXE 与提交内的 Git 对象相同，工作区干净。验收记录单独同步。
 - 现场托盘为 `newThread`。最近五次失败均为新版累计 API 调用次数上限，事件日志均显示静默重试。旧版 `TestRecoveryClassification` 将现场完整 HTTP 400 误判为 `retry`，`tests/project_handoff.py` 在新文案下向旧对话发起第二次请求。`classifier.go` 的 `callLimit` 现在允许“累计”和“调用”之间出现 API 和空白，保留托盘选择与取消、鉴权等停止条件。
 - `gofmt -l` 检查改动的 Go 文件无输出，`go test -count=1 ./...`、`go vet ./...` 和 `git diff --check` 通过。接手后核对了原会话测试输出，补跑分类、详情、连续交接和静默重试后交接的 Go 测试，均通过。
 - `python -B -X utf8 tests/<脚本>.py` 使用真实 App Server 与本地模拟上游。`e2e` 的 17 个隔离会话、`new_thread` 的普通故障后超限和立即超限防循环、`project_handoff` 的有无项目 ID 两种路径、`chained_handoff` 的重新打开与连续交接均通过。根目录 EXE 回放现场相同的 HTTP 400 和“继续”输入，5.22 秒后在同项目创建一个新对话并只发一条交接消息，旧会话超限后收到零次重发。未向真实对话发送请求。
