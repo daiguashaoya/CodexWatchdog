@@ -26,11 +26,14 @@ type rpcHeader struct {
 	Method string
 }
 
-// Client requests only need a thread ID for routing. Other fields can have
-// different wire types from notifications (goal/set uses a string status).
+// Keep routing independent from notification schemas (goal/set uses a
+// string status). ProjectID distinguishes an actual move from a Git refresh.
 type routedRequest struct {
 	rpcHeader
-	Params struct{ ThreadID string }
+	Params struct {
+		ThreadID  string
+		ProjectID *string
+	}
 }
 
 type envelope struct {
@@ -77,6 +80,7 @@ type bridge struct {
 	rollouts     chan RolloutEvent
 	private      map[string]pending
 	desktop      map[string]*task
+	threadOpens  map[string]bool
 	toServer     io.WriteCloser
 	toUI         io.Writer
 	initializeID string
@@ -146,9 +150,16 @@ func (b *bridge) send(req request, p pending) {
 }
 func (b *bridge) fromDesktop(line []byte) error {
 	var m routedRequest
-	if json.Unmarshal(line, &m) == nil && m.Method != "" {
+	if json.Unmarshal(line, &m) == nil && m.Method != "" &&
+		(m.Method != "thread/metadata/update" || m.Params.ProjectID != nil) {
 		if m.Method == "initialize" && m.hasID() && !b.ready {
 			b.initializeID = string(m.ID)
+		}
+		if m.hasID() && (m.Method == "thread/start" || m.Method == "thread/resume" || m.Method == "thread/fork") {
+			if b.threadOpens == nil {
+				b.threadOpens = make(map[string]bool)
+			}
+			b.threadOpens[string(m.ID)] = true
 		}
 		var goalStatus, goalOrigin string
 		if m.Method == "thread/goal/set" {
@@ -165,11 +176,17 @@ func (b *bridge) fromDesktop(line []byte) error {
 			// historical pause. Keep routing (including cancellation) independent
 			// of the schema of the optional turn/start fields.
 			var start struct {
-				Params struct{ TurnTrigger, ParentTurnID, RootTurnID string }
+				Params struct {
+					TurnTrigger, ParentTurnID, RootTurnID string
+					Input                                 json.RawMessage
+				}
 			}
 			if json.Unmarshal(line, &start) == nil {
 				p := start.Params
 				t.composer = p.TurnTrigger == "composer" && p.ParentTurnID == "" && p.RootTurnID == ""
+				// Automatic compaction can fail before a userMessage is persisted.
+				t.userText = inputText(p.Input)
+				t.hasInput = len(p.Input) > 0 && string(p.Input) != "[]" && string(p.Input) != "null"
 			}
 			b.desktop[string(m.ID)] = t
 		}
@@ -251,7 +268,7 @@ func (b *bridge) fromServer(line []byte) error {
 				if ok {
 					if p.query != nil {
 						p.query.reply <- m
-					} else {
+					} else if m.ok() || !b.e.compactRefused(p.task, m.Error) {
 						b.e.ack(p.task, m.ok(), m.Result)
 					}
 				}
@@ -260,6 +277,13 @@ func (b *bridge) fromServer(line []byte) error {
 			if t, ok := b.desktop[string(m.ID)]; ok {
 				delete(b.desktop, string(m.ID))
 				b.e.ack(t, m.ok(), m.Result)
+			}
+			if b.threadOpens[string(m.ID)] {
+				delete(b.threadOpens, string(m.ID))
+				var r openedThread
+				if m.ok() && json.Unmarshal(m.Result, &r) == nil {
+					b.e.rememberPolicy(r.Thread.ID, r.threadPolicy)
+				}
 			}
 		}
 	}
@@ -337,7 +361,7 @@ func (b *bridge) loop(hb func(int)) {
 		}
 	}
 }
-func runBridge(cmd *exec.Cmd, home string, enabled func() string, autoApprove func() bool, notice func(string, string), hb func(int), retryDelay func(int) time.Duration) error {
+func runBridge(cmd *exec.Cmd, home string, enabled func() string, autoApprove func() bool, notice func(string, string), hb func(int), retryDelay func(int) time.Duration, limitMode func() action) error {
 	in, err := cmd.StdinPipe()
 	if err != nil {
 		return err
@@ -353,7 +377,7 @@ func runBridge(cmd *exec.Cmd, home string, enabled func() string, autoApprove fu
 	defer cancel()
 	b := &bridge{ctx: ctx, cancel: cancel, home: home, prefix: "watchdog-" + randomID() + "-", client: make(chan []byte, 8), server: make(chan []byte, 8), queries: make(chan *query), checked: make(chan verdict),
 		rollouts: make(chan RolloutEvent), private: make(map[string]pending), desktop: make(map[string]*task), toServer: in, toUI: os.Stdout, autoApprove: autoApprove}
-	b.e = engine{tasks: make(map[string]*task), retryDelay: retryDelay, enabled: enabled, notice: notice, check: b.startCheck, dispatch: func(t *task, r request) { b.send(r, pending{task: t}) }}
+	b.e = engine{tasks: make(map[string]*task), retryDelay: retryDelay, limitMode: limitMode, enabled: enabled, notice: notice, check: b.startCheck, dispatch: func(t *task, r request) { b.send(r, pending{task: t}) }}
 	go stream(ctx, os.Stdin, b.client)
 	go stream(ctx, out, b.server)
 	go observeBridgeRollouts(ctx, home, func(event RolloutEvent) {

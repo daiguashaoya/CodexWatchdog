@@ -265,7 +265,7 @@ func testSilentRetry(t *testing.T, mode retryMode, seconds []int) {
 		}
 	}
 	cur := e.tasks[rollID]
-	e.server("item/started", params{ThreadID: rollID, TurnID: cur.turnID, Item: struct{ Type, ID string }{"agentMessage", "m1"}}, false)
+	e.server("item/started", params{ThreadID: rollID, TurnID: cur.turnID, Item: wireItem{Type: "agentMessage", ID: "m1"}}, false)
 	e.server("turn/completed", params{ThreadID: rollID, Turn: turn{ID: cur.turnID, Status: "completed"}}, false)
 	e.tick(time.Now().Add(time.Hour))
 	if e.tasks[rollID] != nil || checked != rounds || dispatched != rounds || notices[len(notices)-1] != "任务已恢复并完成" {

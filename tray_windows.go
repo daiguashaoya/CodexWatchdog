@@ -26,6 +26,8 @@ type TrayOptions struct {
 	SetAutoApprove func(bool)
 	RetryMode      func() retryMode
 	SetRetryMode   func(retryMode) error
+	LimitMode      func() action
+	SetLimitMode   func(action) error
 	Exit           func()
 	Open           func()
 	Launch         func()
@@ -43,6 +45,8 @@ const (
 	menuAutoApprove    = 1006
 	menuRetryFixed     = 1007
 	menuRetryBackoff   = 1008
+	menuLimitCompact   = 1009
+	menuLimitNewThread = 1010
 	wmDestroy          = 0x0002
 	wmTimer            = 0x0113
 	wmClose            = 0x0010
@@ -317,6 +321,40 @@ func (a *trayApp) refresh() {
 	}
 }
 
+func (a *trayApp) appendRecoveryMenu(menu uintptr) {
+	appendTrayMenu(menu, mfSeparator, 0, "")
+	if a.opts.RetryMode != nil && a.opts.SetRetryMode != nil {
+		appendTrayMenu(menu, mfString, menuRetryFixed, "固定重试（每 5 秒，无限次）")
+		appendTrayMenu(menu, mfString, menuRetryBackoff, "退避重试（5、10、30 秒各 2 次，之后每分钟）")
+		selected := uintptr(menuRetryFixed)
+		if a.opts.RetryMode() == retryBackoff {
+			selected = menuRetryBackoff
+		}
+		procCheckMenuRadio.Call(menu, menuRetryFixed, menuRetryBackoff, selected, 0)
+		appendTrayMenu(menu, mfSeparator, 0, "")
+	}
+	if a.opts.LimitMode != nil && a.opts.SetLimitMode != nil {
+		appendTrayMenu(menu, mfString, menuLimitCompact, "轮数或上下文超限时压缩")
+		appendTrayMenu(menu, mfString, menuLimitNewThread, "轮数或上下文超限时开新对话")
+		selected := uintptr(menuLimitCompact)
+		if a.opts.LimitMode() == newThread {
+			selected = menuLimitNewThread
+		}
+		procCheckMenuRadio.Call(menu, menuLimitCompact, menuLimitNewThread, selected, 0)
+		appendTrayMenu(menu, mfSeparator, 0, "")
+	}
+}
+
+func (a *trayApp) selectLimitMode(command uintptr) {
+	mode := compact
+	if command == menuLimitNewThread {
+		mode = newThread
+	}
+	if a.opts.LimitMode() != mode && a.opts.SetLimitMode(mode) != nil {
+		a.notify(trayName, "无法保存超限处理方式，请检查状态目录的写入权限。")
+	}
+}
+
 func (a *trayApp) showMenu() {
 	menu, _, _ := procCreatePopupMenu.Call()
 	if menu == 0 {
@@ -340,17 +378,7 @@ func (a *trayApp) showMenu() {
 		}
 		appendTrayMenu(menu, approveFlags, menuAutoApprove, "自动批准审批")
 	}
-	if a.opts.RetryMode != nil && a.opts.SetRetryMode != nil {
-		appendTrayMenu(menu, mfSeparator, 0, "")
-		appendTrayMenu(menu, mfString, menuRetryFixed, "固定重试（每 5 秒，无限次）")
-		appendTrayMenu(menu, mfString, menuRetryBackoff, "退避重试（5、10、30 秒各 2 次，之后每分钟）")
-		selected := uintptr(menuRetryFixed)
-		if a.opts.RetryMode() == retryBackoff {
-			selected = menuRetryBackoff
-		}
-		procCheckMenuRadio.Call(menu, menuRetryFixed, menuRetryBackoff, selected, 0)
-		appendTrayMenu(menu, mfSeparator, 0, "")
-	}
+	a.appendRecoveryMenu(menu)
 	enabled, err := trayStartupEnabled(a.opts.StartupCommand)
 	flags := uint32(mfString)
 	if enabled {
@@ -396,6 +424,8 @@ func (a *trayApp) showMenu() {
 		if a.opts.RetryMode() != mode && a.opts.SetRetryMode(mode) != nil {
 			a.notify(trayName, "无法保存重试策略，请检查状态目录的写入权限。")
 		}
+	case menuLimitCompact, menuLimitNewThread:
+		a.selectLimitMode(command)
 	case menuStartup:
 		if err != nil || traySetStartup(a.opts.StartupCommand, !enabled) != nil {
 			a.notify(trayName, "无法更新开机自启，请检查当前用户的启动项。")

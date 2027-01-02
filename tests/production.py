@@ -78,6 +78,8 @@ def start(client, root, case):
 def run(exe, codex):
     with sandbox(exe, codex, desktop_args) as (root, mock, proc):
         state = root / "watchdog"
+        # This suite explicitly measures the optional fixed interval.
+        (state / "retry-mode").write_text("fixed", encoding="ascii")
         heart = state / f"bridge-{proc.pid}"
         log = state / "events.jsonl"
         with pulse(state) as write:

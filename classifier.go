@@ -2,8 +2,10 @@
 // Blacklist-first recovery policy:
 //  1. Never auto-recover user cancellations, auth/401/403, quota/billing/402,
 //     policy/safety blocks, sandbox errors, or missing-model errors.
-//  2. Auto-compact (then continue) on 100-turn limits or context/token window overflow.
-//  3. Retry silently on all other upstream errors, stream drops, or 4xx/5xx failures.
+//  2. An explicit refusal to compact requires a fresh thread.
+//  3. Classify limits independently of the tray choice, so preflight can
+//     compare the original error even after a live preference change.
+//  4. Retry silently on other upstream errors, stream drops or 4xx/5xx failures.
 package main
 
 import (
@@ -16,9 +18,10 @@ import (
 type action string
 
 const (
-	nothing action = ""
-	retry   action = "retry"
-	compact action = "compact"
+	nothing   action = ""
+	retry     action = "retry"
+	compact   action = "compact"
+	newThread action = "newThread"
 )
 
 type failure struct {
@@ -34,6 +37,7 @@ var turnLimit = regexp.MustCompile(`(?i)(?:\b(?:max(?:imum)?|limit|exceed(?:ed|s
 // Some providers put the limit after the noun, e.g. "maximum number of
 // conversation turns (100)". Keep the number adjacent to the limit clause.
 var maxTurns = regexp.MustCompile(`(?i)\bmax(?:imum)?[ _-]+(?:number of )?(?:conversation[ _-]+)?turns?\b[\s:=(\x22-]*(?:(?:is|of|allowed is)\s+)?100\b`)
+var callLimit = regexp.MustCompile(`(?:本?会话|对话)\s*(?:累计)?调用(?:次数)?\s*(?:已达(?:到)?|已超过|达到|超过)\s*100\s*次\s*上限`)
 
 func classify(f *failure) action {
 	if f == nil || (len(f.Misalignment) > 0 && string(f.Misalignment) != "null") {
@@ -59,6 +63,9 @@ func classify(f *failure) action {
 	}
 	if isBlacklisted(text, info, status) {
 		return nothing
+	}
+	if strings.Contains(strings.Join(strings.Fields(text), ""), "不支持上下文压缩") {
+		return newThread
 	}
 	if needsCompact(text, info, status) {
 		return compact
@@ -92,7 +99,7 @@ func needsCompact(text, info string, status int) bool {
 		return true
 	}
 	normalized := strings.Join(strings.Fields(text), " ")
-	if turnLimit.MatchString(normalized) || maxTurns.MatchString(normalized) {
+	if turnLimit.MatchString(normalized) || maxTurns.MatchString(normalized) || callLimit.MatchString(normalized) {
 		return true
 	}
 	return containsAny(normalized,

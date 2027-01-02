@@ -83,6 +83,8 @@ class Provider(http.server.BaseHTTPRequestHandler):
         # across threads and never store or display raw request content.
         thread_id = self.headers.get("thread-id") or self.headers.get("session-id")
         case = self.server.cases.get(thread_id)
+        if not case and thread_id and hasattr(self.server, "on_new_thread"):
+            case = self.server.on_new_thread(thread_id)
         if self.path != "/v1/responses" or not case or self.headers.get("Authorization"):
             self.server.unexpected.set()
             self.reply(400, b"{}")
@@ -102,10 +104,12 @@ class Provider(http.server.BaseHTTPRequestHandler):
             case.received.set()
         if mode == "hold":
             case.release.wait(35)
-        if mode in ("503", "429", "100", "401", "prev_id", "prev_unavailable", "ctx_limit"):
+        if mode in ("503", "429", "100", "401", "prev_id", "prev_unavailable", "ctx_limit", "calls", "no_compact"):
             message = {"503": "Upstream request failed",
                        "429": "Too many requests. Try again later.",
                        "100": "Maximum of 100 turns exceeded. Please compact and try again.",
+                       "calls": "GPT 本会话累计调用已达 100 次上限",
+                       "no_compact": "本站不支持上下文压缩，请直接新开一个会话继续（此前已完成的轮次会自动保留计入通过率）",
                        "401": "Invalid API key: unauthorized",
                        "prev_id": "previous_response_id is not supported for this model; please send the full conversation history.",
                        "prev_unavailable": "previous_response_id is not available for this user",
@@ -116,6 +120,9 @@ class Provider(http.server.BaseHTTPRequestHandler):
             payload = {"error": {"message": message, "type": fault}}
             if mode == "prev_unavailable":
                 payload["error"]["code"] = "upstream_request_scoped"
+                payload.update(status=400, type="error")
+            if mode == "no_compact":
+                payload["error"]["code"] = "invalid_request_error"
                 payload.update(status=400, type="error")
             self.reply(code, encode(payload))
             return

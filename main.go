@@ -55,7 +55,7 @@ func main() {
 			}
 			hb = func(int) {}
 		}
-		err = runBridge(cmd, home, gate, approve, notify, hb, retryDelay)
+		err = runBridge(cmd, home, gate, approve, notify, hb, retryDelay, limitModeReader(dir))
 	} else {
 		cmd.Stdin, cmd.Stdout = os.Stdin, os.Stdout
 		err = cmd.Run()

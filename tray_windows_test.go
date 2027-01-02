@@ -115,6 +115,48 @@ func TestTraySmoke(t *testing.T) {
 	}
 }
 
+// Build a real Win32 menu without showing a window or touching the live tray.
+func TestRecoveryMenu(t *testing.T) {
+	dir := t.TempDir()
+	bridgeMode := limitModeReader(dir)
+	app := trayApp{opts: TrayOptions{
+		RetryMode: retryModeReader(dir), SetRetryMode: func(mode retryMode) error { return setRetryMode(dir, mode) },
+		LimitMode: limitModeReader(dir), SetLimitMode: func(mode action) error { return setLimitMode(dir, mode) },
+	}}
+	getState := trayUser32.NewProc("GetMenuState")
+	check := func(retryID, limitID uintptr, want action) {
+		t.Helper()
+		menu, _, _ := procCreatePopupMenu.Call()
+		if menu == 0 {
+			t.Fatal("could not create popup")
+		}
+		defer procDestroyMenu.Call(menu)
+		app.appendRecoveryMenu(menu)
+		for _, id := range []uintptr{menuRetryFixed, menuRetryBackoff, menuLimitCompact, menuLimitNewThread} {
+			state, _, _ := getState.Call(menu, id, 0)
+			if uint32(state) == 0xffffffff || (state&mfChecked != 0) != (id == retryID || id == limitID) {
+				t.Fatalf("missing or incorrect check state for item %d: %x", id, state)
+			}
+		}
+		if bridgeMode() != want || limitModeReader(dir)() != want {
+			t.Fatal("existing and restarted bridges must agree with tray")
+		}
+	}
+	check(menuRetryBackoff, menuLimitCompact, compact)
+	app.selectLimitMode(menuLimitNewThread)
+	check(menuRetryBackoff, menuLimitNewThread, newThread)
+	if err := setRetryMode(dir, retryFixed); err != nil {
+		t.Fatal(err)
+	}
+	check(menuRetryFixed, menuLimitNewThread, newThread)
+	app.selectLimitMode(menuLimitCompact)
+	check(menuRetryFixed, menuLimitCompact, compact)
+	if err := put(dir, "limit-mode", "invalid"); err != nil {
+		t.Fatal(err)
+	}
+	check(menuRetryFixed, menuLimitCompact, compact)
+}
+
 // This dedicated test process is driven by tests/tray_menu.ps1 via Explorer.
 // It never launches Codex, changes startup settings or touches the live tray.
 func TestTrayMenuFixture(t *testing.T) {
@@ -124,6 +166,7 @@ func TestTrayMenuFixture(t *testing.T) {
 	label := fmt.Sprintf("WD-Tray-%d", os.Getpid())
 	dir := t.TempDir()
 	var changes []retryMode
+	var limits []action
 	if err := runTray(TrayOptions{
 		Status:    func() string { return label },
 		Paused:    func() bool { return false },
@@ -133,12 +176,20 @@ func TestTrayMenuFixture(t *testing.T) {
 			changes = append(changes, mode)
 			return setRetryMode(dir, mode)
 		},
+		LimitMode: limitModeReader(dir),
+		SetLimitMode: func(mode action) error {
+			limits = append(limits, mode)
+			return setLimitMode(dir, mode)
+		},
 		Open: func() { t.Error("outside click selected Open") },
 		Exit: func() {},
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if len(changes) != 2 || changes[0] != retryBackoff || changes[1] != retryFixed || retryModeReader(dir)() != retryFixed {
+	if len(changes) != 2 || changes[0] != retryFixed || changes[1] != retryBackoff || retryModeReader(dir)() != retryBackoff {
 		t.Fatalf("unexpected retry mode changes: %v", changes)
+	}
+	if len(limits) != 2 || limits[0] != newThread || limits[1] != compact || limitModeReader(dir)() != compact {
+		t.Fatalf("unexpected limit mode changes: %v", limits)
 	}
 }

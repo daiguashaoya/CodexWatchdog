@@ -149,19 +149,31 @@ func writePulse(dir string, n int) {
 
 // Each event loop has its own reader. A temporary Windows sharing error
 // must not shorten a pending backoff. Changing mode never resets the epoch.
-func retryModeReader(dir string) func() retryMode {
-	path := stateFile(dir, "retry-mode")
-	mode := retryFixed
-	return func() retryMode {
+func modeReader[T ~string](dir, name string, fallback, alternative T) func() T {
+	path := stateFile(dir, name)
+	mode := fallback
+	return func() T {
 		b, err := os.ReadFile(path)
 		if err == nil || os.IsNotExist(err) {
-			mode = retryFixed
-			if retryMode(strings.TrimSpace(string(b))) == retryBackoff {
-				mode = retryBackoff
+			mode = fallback
+			if T(strings.TrimSpace(string(b))) == alternative {
+				mode = alternative
 			}
 		}
 		return mode
 	}
+}
+
+func retryModeReader(dir string) func() retryMode {
+	return modeReader(dir, "retry-mode", retryBackoff, retryFixed)
+}
+
+func limitModeReader(dir string) func() action {
+	return modeReader(dir, "limit-mode", compact, newThread)
+}
+
+func setLimitMode(dir string, mode action) error {
+	return put(dir, "limit-mode", string(mode))
 }
 
 func setRetryMode(dir string, mode retryMode) error {
@@ -364,6 +376,18 @@ func controller(self, dir, home string, open bool) error {
 	return runTray(TrayOptions{Status: func() string { s, _ := status(dir); return s }, Paused: monitor.paused,
 		SetPaused: monitor.setPaused,
 		RetryMode: retryModeReader(dir),
+		LimitMode: limitModeReader(dir),
+		SetLimitMode: func(mode action) error {
+			if err := setLimitMode(dir, mode); err != nil {
+				return err
+			}
+			if mode == newThread {
+				record(dir, "", "轮数或上下文超限时将开新对话")
+			} else {
+				record(dir, "", "轮数或上下文超限时将压缩上下文")
+			}
+			return nil
+		},
 		SetRetryMode: func(mode retryMode) error {
 			if err := setRetryMode(dir, mode); err != nil {
 				return err

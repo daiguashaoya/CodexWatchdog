@@ -26,16 +26,16 @@ public static class TrayMenuTest {
     [DllImport("user32.dll")] static extern uint GetMenuItemID(IntPtr menu, int index);
     [DllImport("user32.dll")] static extern int GetMenuItemCount(IntPtr menu);
     [StructLayout(LayoutKind.Sequential)] struct RECT { public int left, top, right, bottom; }
-    public static bool CheckRetryMenu(IntPtr owner, uint selected, uint target) {
+    public static bool CheckRetryMenu(IntPtr owner, uint selected, uint limit, uint target) {
         IntPtr popup = IntPtr.Zero;
         uint tid = GetWindowThreadProcessId(owner, IntPtr.Zero);
         while ((popup = FindWindowEx(IntPtr.Zero, popup, "#32768", null)) != IntPtr.Zero) {
             if (GetWindowThreadProcessId(popup, IntPtr.Zero) != tid) continue;
             IntPtr menu = SendMessageW(popup, 0x01E1, IntPtr.Zero, IntPtr.Zero); // MN_GETHMENU
             if (menu == IntPtr.Zero) return false;
-            for (uint id = 1007; id <= 1008; id++) {
+            for (uint id = 1007; id <= 1010; id++) {
                 uint state = GetMenuState(menu, id, 0);
-                if (state == uint.MaxValue || ((state & 8) != 0) != (id == selected))
+                if (state == uint.MaxValue || ((state & 8) != 0) != (id == selected || id == limit))
                     throw new Exception("Wrong selected retry strategy for item " + id);
             }
             if (target == 0) return true;
@@ -128,7 +128,7 @@ try {
     $owner = [TrayMenuTest]::FindWindow($class, $class)
     $taskbar = [System.Windows.Automation.AutomationElement]::FromHandle([TrayMenuTest]::FindWindow('Shell_TrayWnd', $null))
     Start-Sleep -Milliseconds 500
-    foreach ($round in 1, 2, 3, 4) {
+    foreach ($round in 1, 2, 3, 4, 5, 6) {
         $icon = Find-TrayIcon $taskbar $label
         if (!$icon) { $icon = Find-OverflowIcon $label }
         if (!$icon) {
@@ -144,9 +144,10 @@ try {
         Wait-ForTrayState { [TrayMenuTest]::Popup($owner) } 'Tray menu did not open'
         $hadForeground = [TrayMenuTest]::GetForegroundWindow() -eq $owner
         if (!$hadForeground) { throw 'Tray owner did not acquire foreground' }
-        $selected = if ($round -eq 2) { 1008 } else { 1007 }
-        $target = switch ($round) { 1 { 1008 } 2 { 1007 } default { 0 } }
-        Wait-ForTrayState { [TrayMenuTest]::CheckRetryMenu($owner, $selected, $target) } 'Missing retry options'
+        $selected = if ($round -eq 2) { 1007 } else { 1008 }
+        $limit = if ($round -eq 4) { 1010 } else { 1009 }
+        $target = switch ($round) { 1 { 1007 } 2 { 1008 } 3 { 1010 } 4 { 1009 } default { 0 } }
+        Wait-ForTrayState { [TrayMenuTest]::CheckRetryMenu($owner, $selected, $limit, $target) } 'Missing recovery options'
         if ($target) {
             Wait-ForTrayState { ![TrayMenuTest]::Popup($owner) } 'Retry selection did not close the menu'
             Write-Output "PASS selected retry strategy $target (round $round)"

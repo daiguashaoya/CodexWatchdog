@@ -109,8 +109,8 @@ func TestAutoApproveControlFile(t *testing.T) {
 func TestRetryModeControlFile(t *testing.T) {
 	dir := t.TempDir()
 	tray, bridge := retryModeReader(dir), retryModeReader(dir)
-	if tray() != retryFixed || bridge() != retryFixed {
-		t.Fatal("a new installation should use fixed retries")
+	if tray() != retryBackoff || bridge() != retryBackoff {
+		t.Fatal("a new installation should use backoff retries")
 	}
 	for _, mode := range []retryMode{retryBackoff, retryFixed} {
 		if err := setRetryMode(dir, mode); err != nil {
@@ -121,8 +121,11 @@ func TestRetryModeControlFile(t *testing.T) {
 			t.Fatalf("mode %s not applied to existing and new readers", mode)
 		}
 	}
-	if err := put(dir, "retry-mode", "unknown"); err != nil || bridge() != retryFixed {
-		t.Fatal("malformed preference must default to fixed retries")
+	if err := put(dir, "retry-mode", "unknown"); err != nil || bridge() != retryBackoff {
+		t.Fatal("malformed preference must default to backoff retries")
+	}
+	if err := setRetryMode(dir, retryFixed); err != nil {
+		t.Fatal(err)
 	}
 	if err := os.Mkdir(stateFile(dir, fmt.Sprintf("retry-mode.%d.tmp", os.Getpid())), 0700); err != nil {
 		t.Fatal(err)
@@ -134,6 +137,9 @@ func TestRetryModeControlFile(t *testing.T) {
 
 func TestLiveRetryModeChange(t *testing.T) {
 	dir := t.TempDir()
+	if err := setRetryMode(dir, retryFixed); err != nil {
+		t.Fatal(err)
+	}
 	mode := retryModeReader(dir)
 	b, _, _ := wireBridge(t)
 	e := &b.e

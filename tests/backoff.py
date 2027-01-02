@@ -26,6 +26,7 @@ def run(exe, codex):
         state = root / "watchdog"
         with pulse(state):
             client = Client(proc, mock, send_initialized=False)
+            select_mode(state, "fixed")
             # Switch after the third failure, while the fixed timer is already
             # running. After two full minute waits, switch back while waiting.
             delays = [5, 5, 10, 10, 30, 30, 60, 60, 5]

@@ -27,10 +27,16 @@ type threadGoal struct {
 	TokenBudget, TokensUsed, TimeUsedSeconds int64
 }
 
+type wireItem struct {
+	Type, ID string
+	Content  json.RawMessage
+}
+
 type params struct {
 	ThreadID, TurnID string
 	Turn             turn
-	Item             struct{ Type, ID string }
+	Item             wireItem
+	ThreadSettings   *threadPolicy
 	Status           struct {
 		Type        string
 		ActiveFlags []string
@@ -48,11 +54,12 @@ const (
 	running
 	waiting
 	checking
+	opening
 )
 
 type task struct {
 	id, turnID, epoch, item, ackID string
-	mode                           action // manual (empty), retry, compact, resumeGoal or resumeIncomplete
+	mode                           action
 	phase                          phase
 	attempts                       int // recoveries already dispatched for this task
 	gotItem, acknowledged          bool
@@ -69,7 +76,17 @@ type task struct {
 	composerAt       int64
 	interruptedGoal  *threadGoal // turn-scoped block or confirmed automatic pause
 	autoPausePending bool        // pair Desktop's automatic request with its notification
+	userText         string      // latest user text only, never written to the Watchdog log
+	hasInput         bool        // an attachment-only message must not replay an older request
+	handedOff        bool        // do not cascade into more threads on a failed handoff
+	source           *threadInfo // while awaiting thread/start
+	compactOrigin    *task       // original failure until the compact RPC is acknowledged
 }
+
+func (t *task) pendingRecovery() bool {
+	return t.phase == waiting || t.phase == checking || t.phase == opening
+}
+
 type completedTask struct {
 	task      *task
 	turn      turn
@@ -84,6 +101,8 @@ type engine struct {
 	completed     map[string]completedTask
 	ignored       map[string]struct{}
 	retryDelay    func(int) time.Duration
+	limitMode     func() action
+	policies      map[string]threadPolicy
 	nextRetryPoll time.Time
 	enabled       func() string // empty when paused or the tray is gone
 	notice        func(string, string)
@@ -123,7 +142,7 @@ func (e *engine) stop(t *task, reason string) {
 		return
 	}
 	delete(e.tasks, t.id)
-	if reason == "" && (t.phase == waiting || t.phase == checking) {
+	if reason == "" && t.pendingRecovery() {
 		reason = "待恢复任务已取消，监控或会话状态已变化"
 	}
 	if reason != "" {
@@ -144,9 +163,9 @@ func (e *engine) client(method, id, goalStatus, goalOrigin string) *task {
 			e.tasks[id] = t
 			return t
 		}
-	case "turn/steer", "thread/settings/update", "thread/inject_items":
+	case "turn/steer", "thread/settings/update", "thread/inject_items", "thread/metadata/update":
 		delete(e.completed, id)
-		if t := e.tasks[id]; t != nil && (t.phase == waiting || t.phase == checking) {
+		if t := e.tasks[id]; t != nil && t.pendingRecovery() {
 			e.stop(t, "")
 		}
 	case "thread/goal/set":
@@ -160,7 +179,7 @@ func (e *engine) client(method, id, goalStatus, goalOrigin string) *task {
 			e.recheckGoal(t)
 			return nil
 		}
-		if t.interruptedGoal != nil || t.phase == waiting || t.phase == checking || (goalStatus != "" && goalStatus != "active") {
+		if t.interruptedGoal != nil || t.pendingRecovery() || (goalStatus != "" && goalStatus != "active") {
 			e.stop(t, "")
 		}
 	case "turn/interrupt", "thread/compact/start", "thread/rollback", "thread/revert", "thread/archive", "thread/delete", "thread/unsubscribe", "thread/goal/clear", "thread/shellCommand", "review/start":
@@ -173,6 +192,10 @@ func (e *engine) client(method, id, goalStatus, goalOrigin string) *task {
 // An automatic transition can race the read-only preflight. Retire its ticket
 // so a verdict based on the previous goal cannot dispatch a recovery.
 func (e *engine) recheckGoal(t *task) {
+	if t.phase == opening {
+		e.stop(t, "")
+		return
+	}
 	if t.phase == checking {
 		next := *t
 		next.phase = waiting
@@ -195,6 +218,11 @@ func (e *engine) ack(t *task, ok bool, result json.RawMessage) {
 	if !e.live(t) {
 		return
 	}
+	if t.phase == opening {
+		e.threadOpened(t, ok, result)
+		return
+	}
+	t.compactOrigin = nil
 	if !ok {
 		e.stop(t, "请求未获确认，已停止自动恢复")
 		return
@@ -225,6 +253,8 @@ func (e *engine) ack(t *task, ok bool, result json.RawMessage) {
 		e.notice(t.id, "压缩请求已受理，等待压缩完成")
 	case resumeGoal:
 		e.notice(t.id, "已恢复原目标，由 Codex 自动续跑")
+	case handoffTurn:
+		e.notice(t.id, "新对话已接手原任务")
 	case retry:
 		e.notice(t.id, "静默续跑请求已受理")
 	}
@@ -280,8 +310,12 @@ func (e *engine) server(method string, p params, isRequest bool) {
 	if !isRequest && (method == "thread/closed" || method == "thread/archived" || method == "thread/deleted") {
 		delete(e.ignored, p.ThreadID)
 		delete(e.completed, p.ThreadID)
+		delete(e.policies, p.ThreadID)
 	}
-	if isRequest || method == "thread/goal/cleared" ||
+	if !isRequest && method == "thread/settings/updated" && p.ThreadSettings != nil {
+		e.rememberPolicy(p.ThreadID, *p.ThreadSettings)
+	}
+	if isRequest || method == "thread/goal/cleared" || method == "thread/project/updated" ||
 		method == "thread/reverted" || method == "thread/archived" || method == "thread/deleted" {
 		delete(e.completed, p.ThreadID)
 	}
@@ -296,12 +330,16 @@ func (e *engine) server(method string, p params, isRequest bool) {
 	if isRequest {
 		// Keep tracking active turns across dynamic tool calls and approvals.
 		// Only cancel a pending retry/check ticket if an interactive request arrives.
-		if t.phase == waiting || t.phase == checking {
+		if t.pendingRecovery() {
 			e.stop(t, "")
 		}
 		return
 	}
 	switch method {
+	case "thread/project/updated":
+		if t.pendingRecovery() {
+			e.stop(t, "项目归属已变化，已取消待执行的恢复")
+		}
 	case "thread/closed", "thread/archived", "thread/deleted", "thread/reverted", "thread/goal/cleared":
 		e.stop(t, "")
 	case "thread/goal/updated":
@@ -321,7 +359,7 @@ func (e *engine) server(method string, p params, isRequest bool) {
 		}
 		switch p.Goal.Status {
 		case "active":
-			if t.interruptedGoal != nil || t.phase == waiting || t.phase == checking {
+			if t.interruptedGoal != nil || t.pendingRecovery() {
 				e.stop(t, "") // another client has already resumed the goal
 				return
 			}
@@ -347,7 +385,7 @@ func (e *engine) server(method string, p params, isRequest bool) {
 			e.stop(t, "")
 		}
 	case "thread/status/changed":
-		if p.Status.Type == "notLoaded" || (p.Status.Type == "active" && (t.phase == waiting || t.phase == checking)) {
+		if p.Status.Type == "notLoaded" || (p.Status.Type == "active" && t.pendingRecovery()) {
 			e.stop(t, "")
 		}
 	case "item/started", "item/completed":
@@ -363,6 +401,9 @@ func (e *engine) server(method string, p params, isRequest bool) {
 			}
 		} else if t.mode == compact && p.Item.Type == "userMessage" {
 			e.stop(t, "")
+		} else if method == "item/completed" && p.Item.Type == "userMessage" && t.mode != handoffTurn {
+			t.userText = inputText(p.Item.Content)
+			t.hasInput = true
 		}
 	case "turn/completed":
 		if p.Turn.ID != t.turnID || t.phase != running || t.end != nil {
@@ -427,6 +468,10 @@ func (e *engine) finish(t *task, result turn) {
 		t.composerAt = result.StartedAt
 	}
 	t.cause = reason
+	if reason == newThread {
+		e.scheduleHandoff(t)
+		return
+	}
 	if t.mode == compact {
 		reason = compact
 	} // a failed compact must never turn into a plain continuation
@@ -438,7 +483,11 @@ func (e *engine) finish(t *task, result turn) {
 	t.due = t.failedAt.Add(delay)
 	label := "上游请求失败，待核对后静默续跑"
 	if reason == compact {
-		label = "待核对后压缩上下文，成功后静默续跑"
+		if e.shouldOpenThread() {
+			label = "待核对后开新对话接手任务"
+		} else {
+			label = "待核对后压缩上下文，成功后静默续跑"
+		}
 	}
 	e.notice(t.id, fmt.Sprintf("%s（第 %d 次，%s 后）", label, t.attempts+1, delay))
 }
@@ -528,19 +577,27 @@ func (e *engine) checked(t *task, result checkResult) {
 	if result.staleIndex {
 		e.notice(t.id, "历史索引滞后，已通过实时事件和本地日志核对最新轮次")
 	}
+	if !t.hasInput && t.userText == "" {
+		t.userText = result.latestText
+	}
 	a, count := t.mode, t.attempts
 	if t.checkCompact {
 		a = retry
 	} else {
 		count++
 	}
+	if a == newThread || (a == compact && e.shouldOpenThread()) {
+		e.openThread(t, result.source)
+		return
+	}
 	next := &task{id: t.id, mode: a, attempts: count, phase: starting, epoch: t.epoch,
-		composerAt: t.composerAt,
-		due:        time.Now().Add(45 * time.Second)}
+		composerAt: t.composerAt, userText: t.userText, hasInput: t.hasInput, handedOff: t.handedOff,
+		due: time.Now().Add(45 * time.Second)}
 	e.tasks[t.id] = next
 	args := map[string]any{"threadId": t.id}
 	if a == compact {
 		next.interruptedGoal = t.interruptedGoal
+		next.compactOrigin = t
 		e.dispatch(next, request{"thread/compact/start", args})
 		return
 	}
@@ -557,7 +614,7 @@ func (e *engine) checked(t *task, result checkResult) {
 	e.dispatch(next, request{"turn/start", args})
 }
 
-// No thread/resume, no alternate backend, no permission/model overrides.
+// No thread/resume or alternate backend.
 // Both the in-memory state and the persisted failure must still agree.
 type caller func(context.Context, string, any, any) error
 
@@ -613,6 +670,8 @@ func goalVeto(raw json.RawMessage, t task) string {
 type checkResult struct {
 	why        string
 	staleIndex bool
+	source     *threadInfo
+	latestText string
 }
 
 // A rewritten rollout can leave the paginated history index stuck on an
@@ -640,12 +699,18 @@ func preflight(ctx context.Context, rpc caller, home string, t task) checkResult
 	if why := goalVeto(g.Goal, t); why != "" {
 		return checkResult{why: why}
 	}
-	var list struct{ Data []turn }
+	var list struct{ Data []indexedTurn }
 	args := map[string]any{"threadId": t.id, "sortDirection": "desc", "limit": 1, "itemsView": "notLoaded"}
-	if rpc(ctx, "thread/turns/list", args, &list) != nil || len(list.Data) != 1 {
+	// A user-initiated compact or server-initiated turn can have no composer
+	// input. Ask only for recent summaries and never re-submit inline images.
+	needText := !t.hasInput && t.userText == "" && !t.checkCompact && (t.mode == newThread || t.mode == compact)
+	if needText {
+		args["limit"], args["itemsView"], args["deferImages"] = 8, "summary", true
+	}
+	if rpc(ctx, "thread/turns/list", args, &list) != nil || len(list.Data) == 0 || (!needText && len(list.Data) != 1) {
 		return checkResult{why: "无法确认最新轮次"}
 	}
-	last := list.Data[0]
+	last := list.Data[0].turn
 	var observed *turn
 	if last.ID != t.turnID {
 		if !olderIndexedTurn(last, t) {
@@ -670,13 +735,7 @@ func preflight(ctx context.Context, rpc caller, home string, t task) checkResult
 	} else if last.Status != "failed" || t.cause == nothing || classify(last.Error) != t.cause {
 		return checkResult{why: "失败状态已变化"}
 	}
-	var r struct {
-		Thread struct {
-			ID, Path, ParentThreadID string
-			Ephemeral                bool
-			Status                   struct{ Type string }
-		}
-	}
+	var r struct{ Thread threadInfo }
 	if rpc(ctx, "thread/read", id, &r) != nil || r.Thread.ID != t.id {
 		return checkResult{why: "会话不在可恢复状态"}
 	}
@@ -692,6 +751,11 @@ func preflight(ctx context.Context, rpc caller, home string, t task) checkResult
 	if err != nil || !filepath.IsLocal(rel) {
 		return checkResult{why: "本地日志路径无法核对"}
 	}
+	if t.mode == newThread || (t.mode == compact && !t.checkCompact) {
+		// The menu can change during preflight. Only a handoff depends on
+		// project identity, so a lookup failure never vetoes normal compaction.
+		r.Thread.resolveProject(ctx, rpc)
+	}
 	if t.mode == resumeIncomplete {
 		if !verifyRolloutTaskStatus(path, t.id, t.turnID, taskStatusIncomplete, observed) {
 			return checkResult{why: "本地日志未确认该轮的 INCOMPLETE 标记"}
@@ -702,5 +766,9 @@ func preflight(ctx context.Context, rpc caller, home string, t task) checkResult
 		}
 		return checkResult{why: "本地日志未确认该轮终态"}
 	}
-	return checkResult{staleIndex: observed != nil}
+	result := checkResult{staleIndex: observed != nil, source: &r.Thread}
+	if needText && observed == nil {
+		result.latestText = latestUserText(list.Data)
+	}
+	return result
 }
