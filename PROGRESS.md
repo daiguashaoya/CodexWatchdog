@@ -1,11 +1,13 @@
 # 开发进度
 
-- 当前任务 W6 已验收：源码、测试、文档和已构建 EXE 共 23 个修改/新增文件已提交为 `2beddc6`，并从 `e77045d` 正常推送到 `origin/main`。`git ls-remote origin refs/heads/main`、本地 HEAD 和 `origin/main` 均为 `2beddc6bb28d5588004850cc827a1d8b11187601`，当时工作区干净。此验收记录作为后续文档提交同步；无待发布功能修改。
-- W6 提交前复核：`go test -count=1 ./...`、`go vet ./...`、`git diff --check`、`python -B -X utf8 tests/new_thread.py` 和 `python -B -X utf8 tests/project_handoff.py` 全部通过。默认退避实测 5.05、5.05、10.06 秒，三个项目归属场景均通过。以 `-trimpath -ldflags "-s -w -H=windowsgui"` 重新构建后，与根目录 EXE 的 SHA-256 同为 `764E827BE5C32B0D3350F92C99C6D5D7239656BBF3BA461B5D4026849672B282`。集成测试首次因 CLI 不在 PATH 而未运行，补入已安装 Desktop 的 `app/resources`（仅当前进程环境）后通过。
-- 分支 `main`，开发起点 `e77045d`。W1–W6 均已验收，功能已提交并推送。关键文件为 `classifier.go`、`engine.go`、`bridge.go`、`handoff.go`、`controller_windows.go`、`tray_windows.go`。
-- 隔离验证发现仅指定目录并不会让 App Server 把会话列入该项目。新版传递 `projectId`，对缺少 ID 的旧会话按唯一项目根目录匹配。`tests/project_handoff.py` 用两个项目验证两种触发方式及旧会话，检查新对话仅在目标项目中出现，原会话归属不变。移动项目时取消待交接任务，普通 Git 元数据更新不会误取消。
-- 已读 `classifier.go`、`engine.go`、`bridge.go`、托盘和测试。旧版初始值为固定重试，本机已选择退避。指定会话连续 6 次收到不支持压缩的 HTTP 400，包含额外括号说明。旧版会普通重试。
-- 使用项目 `.tools/go/bin/go.exe`、`.tools/go-cache` 与 `.tools/gomod-cache`。旧版 `TestRecoveryClassification`、`TestRetryModeControlFile` 和 `tests/new_thread.py` 分别复现错分、固定默认值、原会话重试。已改默认值和分类，`go test -count=1 -run 'Test(RecoveryMenu|RecoveryClassification|RetryModeControlFile|LiveRetryModeChange)' -v .` 通过，含 Win32 菜单状态。
-- 用户选定新会话自动接手最近的用户请求和原会话链接，不复制整段历史。新增测试曾复现手动压缩缺少用户请求和压缩 RPC 直接拒绝后不交接，已用最近的用户消息摘要和原失败重新预检修复。`new_thread.py` 通过，覆盖压缩前输入、手动压缩、只读权限、交接内容和防循环。默认间隔实测 5.05、5.05、10.06 秒。
-- `go test -count=1 ./...`、`go vet ./...`、`git diff --check`、托盘脚本语法检查均通过。`e2e.py`、`production.py`、`goal_history.py`、`stale_history.py`、`goal_resume.py`、`autocompact.py` 均通过。`backoff.py` 在本轮较早的构建上实测 5、10、30、60 秒各两次及切回 5 秒。未在用户桌面点击托盘或连接真实第三方上游。
-- 根目录 `CodexWatchdog.exe` 已与 `.tools/watchdog-project-final.exe` 核对 SHA-256 一致，旧版已备份至 `CodexWatchdog.old-before-project-handoff-e77045d.exe`。已直接用根目录文件复跑 `python -B -X utf8 tests/project_handoff.py` 通过。没有未解决的测试失败。用户当前的旧进程仍在运行，待任务结束后退出 Desktop 及旧托盘，再从 `Start.cmd` 启动新版。
+- W9 正在发布 W7、W8 的 250K 交接功能。当前分支 `main`，起点 `55e83cb`，已核对 13 个待提交文件。下一步复测、核对构建哈希并推送至 `origin/main`，再比对远端提交号和工作区状态。
+- W7 回归测试已复现。`go test -count=1 -run 'Test(RecoveryClassification|ContextLimitInDetails|Context250KHandoff|CompactionRPCRefusal)$' .` 在原版把真实错误判为 `retry`，带窗口超限标记时判为 `compact`。`python -B -X utf8 tests/project_handoff.py` 在隔离项目中观察到原版向旧会话发出第二次请求。
+- `classifier.go` 识别真实 HTTP 400 `invalid_request_error` 中的 250K 提示首句。`engine.go` 和 `handoff.go` 复用 `newThread`，通知区分两种直接交接原因。项目匹配、最近请求和原链接、权限、取消及防循环规则沿用原逻辑。详见 `README.md` 和 `DECISIONS.md`。
+
+## 验证与启用
+
+- 本机先运行 `. .\.tools\newthread-env.ps1`，使用仓库内 Go 1.25 和 Desktop 自带 CLI。`gofmt -l` 无输出，`go test -count=1 ./...`、`go vet ./...`、`git diff --check` 通过。首次捕获格式检查输出时沙箱拒绝本地管道，获准在沙箱外重跑后通过。
+- 使用真实 App Server 和本地模拟上游，`python -B -X utf8 tests/new_thread.py .tools/watchdog-250k-final.exe` 全部通过。首次 250K 交接耗时 0.44 秒，503 后遇到 250K 耗时 0.45 秒，新会话再次受限时只创建一次。默认退避实测 5.03、5.08、10.03 秒。
+- `python -B -X utf8 tests/e2e.py .tools/watchdog-250k-final.exe` 的 17 个隔离会话均通过。`python -B -X utf8 tests/project_handoff.py` 在候选版和根目录版均通过两个项目的五个场景，包括有项目 ID 和缺少 ID 的 250K 交接。未对实际对话或第三方上游发起测试请求。
+- 按 `Build.cmd` 的编译参数构建，根目录 `CodexWatchdog.exe` 与 `.tools/watchdog-250k-final.exe` 的 SHA-256 均为 `1A00E3BE45A8FD0E97F8DED042CD89B73C50AC287D8D90E0B38A77BA1FFE30C9`。旧版备份 `CodexWatchdog.old-before-250k-55e83cb.exe` 已核对原哈希。
+- 没有待修复的测试失败。为保留在跑任务，未重启用户进程。启用新版时完全退出 Desktop 与旧托盘，再双击 `Start.cmd`。新版仅处理启动后监测到的失败。

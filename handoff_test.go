@@ -79,23 +79,46 @@ func TestProjectChangeDuringRecovery(t *testing.T) {
 const unsupported = "本站不支持上下文压缩，请直接新开一个会话继续（此前已完成的轮次会自动保留计入通过率）"
 
 func TestUnsupportedNeverRetriesOldThread(t *testing.T) {
-	for _, mode := range []action{nothing, compact, retry, resumeIncomplete} {
+	checkDirectHandoff(t, unsupported, "上游不支持压缩")
+}
+
+func TestContext250KHandoff(t *testing.T) {
+	checkDirectHandoff(t, context250K, "会话上下文已达到或接近 250K 上限")
+}
+
+func checkDirectHandoff(t *testing.T, message, reason string) {
+	t.Helper()
+	for _, mode := range []action{nothing, compact, retry, resumeIncomplete, handoffTurn} {
 		t.Run("after-"+string(mode), func(t *testing.T) {
 			b, _, _ := wireBridge(t)
 			e := &b.e
+			e.limitMode = func() action { return compact }
 			e.retryDelay = retryBackoff.delay
-			cur := &task{id: rollID, turnID: rollTurn, epoch: "live", phase: running, attempts: 7, mode: mode}
+			cur := &task{id: rollID, turnID: rollTurn, epoch: "live", phase: running, attempts: 7,
+				mode: mode, handedOff: mode == handoffTurn}
 			e.tasks[rollID] = cur
-			e.finish(cur, turn{ID: rollTurn, Status: "failed", Error: &failure{Message: unsupported}})
-			if cur.mode != "newThread" || !cur.failedAt.IsZero() || cur.due.After(time.Now().Add(time.Second)) {
-				t.Fatal("unsupported compaction was scheduled as an ordinary retry")
+			var notice string
+			e.notice = func(_, text string) { notice = text }
+			e.finish(cur, turn{ID: rollTurn, Status: "failed", Error: &failure{Message: message}})
+			if !strings.Contains(notice, reason) || strings.Contains(notice, "通过率") ||
+				(message == context250K && strings.Contains(notice, "不支持压缩")) {
+				t.Fatalf("wrong handoff reason: %q", notice)
+			}
+			if mode == handoffTurn {
+				if e.tasks[rollID] != nil || !strings.Contains(notice, "避免重复创建") {
+					t.Fatalf("repeated error did not stop the chain: %q", notice)
+				}
+				return
+			}
+			if cur.mode != newThread || cur.cause != newThread || !cur.failedAt.IsZero() || cur.due.After(time.Now().Add(time.Second)) {
+				t.Fatalf("expected direct handoff, got mode=%q cause=%q due=%v", cur.mode, cur.cause, cur.due)
 			}
 			e.check = func(*task) {}
 			e.tick(cur.due)
 			e.client("turn/interrupt", rollID, "", "")
 			e.checked(cur, checkResult{})
 			if e.tasks[rollID] != nil {
-				t.Fatal("cancelled recovery survived")
+				t.Fatal("cancelled handoff survived")
 			}
 		})
 	}
@@ -144,7 +167,7 @@ func TestLimitChoiceAndHandoff(t *testing.T) {
 }
 
 func TestCompactionRPCRefusal(t *testing.T) {
-	for _, msg := range []string{unsupported, "HTTP 401: " + unsupported, "unconfirmed"} {
+	for _, msg := range []string{unsupported, context250K, "HTTP 401: " + unsupported, "HTTP 401: " + context250K, "unconfirmed"} {
 		b, _, _ := wireBridge(t)
 		e := &b.e
 		e.check = func(*task) {}
@@ -160,7 +183,7 @@ func TestCompactionRPCRefusal(t *testing.T) {
 			t.Fatal(err)
 		}
 		next := e.tasks[rollID]
-		if msg != unsupported {
+		if msg != unsupported && msg != context250K {
 			if next != nil {
 				t.Fatal("unexpected recovery from a denied or uncertain RPC")
 			}

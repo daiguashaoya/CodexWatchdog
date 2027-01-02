@@ -469,7 +469,7 @@ func (e *engine) finish(t *task, result turn) {
 	}
 	t.cause = reason
 	if reason == newThread {
-		e.scheduleHandoff(t)
+		e.scheduleHandoff(t, result.Error)
 		return
 	}
 	if t.mode == compact {

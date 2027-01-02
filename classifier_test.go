@@ -5,6 +5,8 @@ import (
 	"testing"
 )
 
+const context250K = "当前会话上下文已达到或接近 250K 上限，请新开会话继续。此前已通过的会话不受影响，符合平台截断免计条件的短会话不计入通过率。"
+
 func TestRecoveryClassification(t *testing.T) {
 	for _, tc := range []struct {
 		message, info string
@@ -26,6 +28,15 @@ func TestRecoveryClassification(t *testing.T) {
 		{"HTTP 413: 本站不支持上下文压缩，请直接新开一个会话继续", "", "newThread"},
 		{"本站不支持上下文压缩，请直接新开一个会话继续", `"contextWindowExceeded"`, "newThread"},
 		{"HTTP 401: 本站不支持上下文压缩，请直接新开一个会话继续", "", nothing},
+		{`{"error":{"code":"invalid_request_error","message":"` + context250K + `","type":"invalid_request_error"},"status":400,"type":"error"}`, "", newThread},
+		{"当前会话上下文已达到或接近250k上限, 请新开会话继续", `"contextWindowExceeded"`, newThread},
+		{"HTTP 413: 当前会话上下文已达到或接近　250K 上限，请新开会话继续。", "", newThread},
+		{"HTTP 403: " + context250K, "", nothing},
+		{"用户取消：" + context250K, "", nothing},
+		{"当前会话上下文已达到或接近 250K 上限，请压缩上下文", "", compact},
+		{"当前会话上下文已达到或接近 1250K 上限，请新开会话继续", `"contextWindowExceeded"`, compact},
+		{"GPT 当前会话已达 100 轮上限，请新开会话继续。", `"badRequest"`, compact},
+		{"上传文件已达到或接近 250K 上限，请新开会话继续。", "", retry},
 		// Turn limits and context/token window overflow trigger compact.
 		{"Maximum of 100 turns exceeded", `"badRequest"`, compact},
 		{"The maximum number of turns is 100. Please compact.", `"badRequest"`, compact},
@@ -55,5 +66,11 @@ func TestRecoveryClassification(t *testing.T) {
 		if got := classify(&failure{Message: tc.message, CodexErrorInfo: json.RawMessage(tc.info)}); got != tc.want {
 			t.Errorf("%q / %s: got %q, want %q", tc.message, tc.info, got, tc.want)
 		}
+	}
+}
+
+func TestContextLimitInDetails(t *testing.T) {
+	if got := classify(&failure{Message: "HTTP 400", AdditionalDetails: context250K}); got != newThread {
+		t.Fatalf("got %q, want new thread", got)
 	}
 }

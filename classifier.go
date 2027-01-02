@@ -2,7 +2,7 @@
 // Blacklist-first recovery policy:
 //  1. Never auto-recover user cancellations, auth/401/403, quota/billing/402,
 //     policy/safety blocks, sandbox errors, or missing-model errors.
-//  2. An explicit refusal to compact requires a fresh thread.
+//  2. An explicit refusal to compact or the 250K restart notice requires a fresh thread.
 //  3. Classify limits independently of the tray choice, so preflight can
 //     compare the original error even after a live preference change.
 //  4. Retry silently on other upstream errors, stream drops or 4xx/5xx failures.
@@ -38,6 +38,20 @@ var turnLimit = regexp.MustCompile(`(?i)(?:\b(?:max(?:imum)?|limit|exceed(?:ed|s
 // conversation turns (100)". Keep the number adjacent to the limit clause.
 var maxTurns = regexp.MustCompile(`(?i)\bmax(?:imum)?[ _-]+(?:number of )?(?:conversation[ _-]+)?turns?\b[\s:=(\x22-]*(?:(?:is|of|allowed is)\s+)?100\b`)
 var callLimit = regexp.MustCompile(`(?:本?会话|对话)\s*(?:累计)?调用(?:次数)?\s*(?:已达(?:到)?|已超过|达到|超过)\s*100\s*次\s*上限`)
+var context250KRestart = regexp.MustCompile(`当前会话上下文已达到或接近250[Kk]上限[，,。.]?请新开会话继续`)
+
+// Only explicit handoffs override the tray choice. The provider's trailing
+// accounting explanation may change and must never be copied into notices.
+func (f *failure) handoffReason() string {
+	text := strings.Join(strings.Fields(f.Message+" "+f.AdditionalDetails), "")
+	switch {
+	case context250KRestart.MatchString(text):
+		return "会话上下文已达到或接近 250K 上限"
+	case strings.Contains(text, "不支持上下文压缩"):
+		return "上游不支持压缩"
+	}
+	return ""
+}
 
 func classify(f *failure) action {
 	if f == nil || (len(f.Misalignment) > 0 && string(f.Misalignment) != "null") {
@@ -64,7 +78,7 @@ func classify(f *failure) action {
 	if isBlacklisted(text, info, status) {
 		return nothing
 	}
-	if strings.Contains(strings.Join(strings.Fields(text), ""), "不支持上下文压缩") {
+	if f.handoffReason() != "" {
 		return newThread
 	}
 	if needsCompact(text, info, status) {

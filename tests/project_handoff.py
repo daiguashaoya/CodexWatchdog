@@ -30,7 +30,10 @@ def run(exe, codex):
             return mock.cases[tid]
 
         mock.on_new_thread = on_new_thread
-        for index, explicit, trigger in ((0, True, "no_compact"), (1, True, "calls"), (0, False, "no_compact")):
+        for index, explicit, trigger in (
+            (1, True, "ctx_250k"), (0, False, "ctx_250k"),
+            (0, True, "no_compact"), (1, True, "calls"), (0, False, "no_compact"),
+        ):
             cwd, pid = projects[index]
             if trigger == "calls":
                 (root / "watchdog" / "limit-mode").write_text("newThread", encoding="ascii")
@@ -46,8 +49,10 @@ def run(exe, codex):
             before = len(created)
             client.call("turn/start", {"threadId": tid, "turnTrigger": "composer",
                                        "input": [{"type": "text", "text": prompt}]})
-            check(client.wait(lambda: len(created) > before and mock.cases[created[-1]].completed, 12),
-                  "No new conversation in project")
+            check(client.wait(lambda: len(old.calls) > 1 or
+                              (len(created) > before and mock.cases[created[-1]].completed), 12),
+                  f"{trigger}: no new conversation in project")
+            check(len(old.calls) == 1, f"{trigger}: retried or compacted the old conversation")
             new_id = created[-1]
             dst = client.call("thread/read", {"threadId": new_id, "includeTurns": True})["thread"]
             check(dst["projectId"] == pid and Path(dst["cwd"]) == cwd, "New thread lost project or cwd")

@@ -24,6 +24,9 @@ def run(exe, codex):
             mock.on_new_thread = new_thread
             for name, modes, preference, outcome in [
                 ("direct", ["no_compact"], None, "ok"),
+                ("250k", ["ctx_250k"], "compact", "ok"),
+                ("250k-after-retry", ["503", "ctx_250k"], "compact", "ok"),
+                ("250k-no-loop", ["ctx_250k"], "newThread", "ctx_250k"),
                 ("compact-failed", ["calls", "no_compact"], "compact", "ok"),
                 ("chosen", ["calls"], "newThread", "ok"),
                 ("context", ["ctx_limit"], "newThread", "ok"),
@@ -54,8 +57,8 @@ def run(exe, codex):
                 check(new_id != tid and client.wait(lambda: bool(new.completed), 6), "No new turn")
                 check(new.completed[0]["status"] == ("completed" if outcome == "ok" else "failed"), "Wrong new result")
                 gap = new.calls[0].when - case.calls[-1].when
-                if modes[-1] == "no_compact":
-                    check(gap < 4.9, f"{name}: unsupported compression waited for a retry")
+                if modes[-1] in ("no_compact", "ctx_250k"):
+                    check(gap < 4.9, f"{name}: direct handoff waited for a retry")
                 th = client.call("thread/read", {"threadId": new_id, "includeTurns": True})["thread"]
                 listed = {t["id"] for t in client.call("thread/list", {"limit": 50})["data"]}
                 check({tid, new_id} <= listed, f"{name}: original or new thread missing from list")
@@ -74,7 +77,7 @@ def run(exe, codex):
                       f"{name}: missing latest request/link or copied assistant output")
                 if name == "before-input":
                     check("WD-CASE-before-input" not in text, "Replayed stale user request")
-                client.wait(lambda: False, 5.6 if name == "no-loop" else .45)
+                client.wait(lambda: False, 5.6 if outcome != "ok" else .45)
                 check(len(created) == before + 1 and len(case.calls) == len(modes) and len(new.calls) == 1,
                       f"{name}: duplicate recovery")
                 print(f"PASS {name} old={len(case.calls)} new=1 handoff={gap:.2f}s", flush=True)

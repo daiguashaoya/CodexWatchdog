@@ -102,16 +102,17 @@ func latestUserText(turns []indexedTurn) string {
 	return ""
 }
 
-func (e *engine) scheduleHandoff(t *task) {
+func (e *engine) scheduleHandoff(t *task, err *failure) {
+	reason := err.handoffReason()
 	if t.handedOff {
-		e.stop(t, "新对话仍不支持压缩，已停止，避免重复创建会话")
+		e.stop(t, "新对话仍受限（"+reason+"），已停止，避免重复创建会话")
 		return
 	}
 	t.mode, t.phase, t.checkCompact = newThread, waiting, false
 	// Let the terminal rollout record flush. This is not a retry timer.
 	t.failedAt = time.Time{}
 	t.due = time.Now().Add(250 * time.Millisecond)
-	e.notice(t.id, "上游不支持压缩，核对后直接开新对话")
+	e.notice(t.id, reason+"，核对后直接开新对话")
 }
 
 // Some servers reject thread/compact/start itself, before a turn exists.
@@ -128,7 +129,7 @@ func (e *engine) compactRefused(t *task, raw json.RawMessage) bool {
 	original := *t.compactOrigin
 	original.autoPausePending, original.interruptedGoal = t.autoPausePending, t.interruptedGoal
 	e.tasks[t.id] = &original
-	e.scheduleHandoff(&original)
+	e.scheduleHandoff(&original, &err)
 	return true
 }
 
