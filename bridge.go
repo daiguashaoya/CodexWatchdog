@@ -80,7 +80,7 @@ type bridge struct {
 	rollouts     chan RolloutEvent
 	private      map[string]pending
 	desktop      map[string]*task
-	threadOpens  map[string]bool
+	threadOpens  map[string]*task // only a resume can reference a live recovery ticket
 	toServer     io.WriteCloser
 	toUI         io.Writer
 	initializeID string
@@ -157,9 +157,13 @@ func (b *bridge) fromDesktop(line []byte) error {
 		}
 		if m.hasID() && (m.Method == "thread/start" || m.Method == "thread/resume" || m.Method == "thread/fork") {
 			if b.threadOpens == nil {
-				b.threadOpens = make(map[string]bool)
+				b.threadOpens = make(map[string]*task)
 			}
-			b.threadOpens[string(m.ID)] = true
+			var resumed *task
+			if m.Method == "thread/resume" {
+				resumed = b.e.tasks[m.Params.ThreadID]
+			}
+			b.threadOpens[string(m.ID)] = resumed
 		}
 		var goalStatus, goalOrigin string
 		if m.Method == "thread/goal/set" {
@@ -278,11 +282,16 @@ func (b *bridge) fromServer(line []byte) error {
 				delete(b.desktop, string(m.ID))
 				b.e.ack(t, m.ok(), m.Result)
 			}
-			if b.threadOpens[string(m.ID)] {
+			if resumed, ok := b.threadOpens[string(m.ID)]; ok {
 				delete(b.threadOpens, string(m.ID))
 				var r openedThread
 				if m.ok() && json.Unmarshal(m.Result, &r) == nil {
 					b.e.rememberPolicy(r.Thread.ID, r.threadPolicy)
+					if resumed != nil && b.e.tasks[r.Thread.ID] == resumed {
+						// A successful resume is followed by a goal snapshot even
+						// for ordinary conversations without a goal.
+						resumed.expectResumeSync()
+					}
 				}
 			}
 		}

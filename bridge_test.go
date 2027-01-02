@@ -87,6 +87,107 @@ func TestWireCancelDuringCheck(t *testing.T) {
 	}
 }
 
+func TestResumeWithoutGoalKeepsRecovery(t *testing.T) {
+	for _, phase := range []phase{running, waiting, checking} {
+		b, client, server := wireBridge(t)
+		cur := &task{id: rollID, turnID: "a", phase: phase, epoch: "live", acknowledged: true}
+		b.e.tasks[rollID] = cur
+		for i := 1; i <= 2; i++ {
+			client(fmt.Sprintf(`{"id":%d,"method":"thread/resume","params":{"threadId":%q,"excludeTurns":true}}`, i, rollID))
+			server(fmt.Sprintf(`{"id":%d,"result":{"thread":{"id":%q}}}`, i, rollID))
+			server(`{"method":"thread/goal/cleared","params":{"threadId":"` + rollID + `"}}`)
+			if b.e.tasks[rollID] != cur || cur.phase != phase {
+				t.Fatalf("resume %d lost tracked task in phase %v", i, phase)
+			}
+		}
+		if phase == running {
+			server(`{"method":"turn/completed","params":{"threadId":"` + rollID + `","turn":{"id":"a","status":"failed","error":{"message":"HTTP 503"}}}}`)
+			if cur.phase != waiting || cur.mode != retry {
+				t.Fatal("reopened turn did not schedule recovery")
+			}
+		}
+		server(`{"method":"thread/goal/cleared","params":{"threadId":"` + rollID + `"}}`)
+		if b.e.tasks[rollID] != nil {
+			t.Fatal("resume masked a later goal clear")
+		}
+	}
+}
+
+func TestResumeDoesNotMaskCancellation(t *testing.T) {
+	for _, what := range []string{"rejected", "other thread", "replaced", "interrupt", "explicit clear",
+		"activity", "known active", "blocked", "pending pause", "different response", "fork", "expired"} {
+		t.Run(what, func(t *testing.T) {
+			b, client, server := wireBridge(t)
+			cur := &task{id: rollID, turnID: "a", phase: running, epoch: "live"}
+			b.e.tasks[rollID] = cur
+			method := "thread/resume"
+			if what == "fork" {
+				method = "thread/fork"
+			}
+			client(`{"id":"r","method":"` + method + `","params":{"threadId":"` + rollID + `"}}`)
+			response := `{"id":"r","result":{"thread":{"id":"` + rollID + `"}}}`
+			switch what {
+			case "rejected":
+				response = `{"id":"r","error":{"code":-1}}`
+			case "other thread":
+				response = `{"id":"r","result":{"thread":{"id":"` + rollTurn + `"}}}`
+			case "different response":
+				response = `{"id":"other","result":{"thread":{"id":"` + rollID + `"}}}`
+			case "replaced":
+				server(`{"method":"turn/started","params":{"threadId":"` + rollID + `","turn":{"id":"b"}}}`)
+			case "blocked":
+				cur.interruptedGoal = &threadGoal{ThreadID: rollID, Status: "blocked"}
+			case "known active":
+				server(`{"method":"thread/goal/updated","params":{"threadId":"` + rollID + `","goal":{"status":"active"}}}`)
+			case "pending pause":
+				cur.autoPausePending = true
+			}
+			server(response)
+			switch what {
+			case "explicit clear", "interrupt":
+				action := "thread/goal/clear"
+				if what == "interrupt" {
+					action = "turn/interrupt"
+				}
+				client(`{"id":3,"method":"` + action + `","params":{"threadId":"` + rollID + `"}}`)
+				if b.e.tasks[rollID] != nil {
+					t.Fatal("explicit user action did not stop recovery")
+				}
+			case "activity":
+				server(`{"method":"thread/goal/updated","params":{"threadId":"` + rollID + `","goal":{"status":"active"}}}`)
+			case "expired":
+				cur.resumeGoalSyncs = []time.Time{time.Now().Add(-time.Millisecond)}
+			}
+			server(`{"method":"thread/goal/cleared","params":{"threadId":"` + rollID + `"}}`)
+			if b.e.tasks[rollID] != nil {
+				t.Fatal("unrelated clear was swallowed")
+			}
+		})
+	}
+}
+
+func TestOverlappingResumeSnapshots(t *testing.T) {
+	b, client, server := wireBridge(t)
+	cur := &task{id: rollID, phase: running, epoch: "live"}
+	b.e.tasks[rollID] = cur
+	for _, id := range []string{"one", "two"} {
+		client(`{"id":"` + id + `","method":"thread/resume","params":{"threadId":"` + rollID + `"}}`)
+	}
+	for _, id := range []string{"two", "one"} {
+		server(`{"id":"` + id + `","result":{"thread":{"id":"` + rollID + `"}}}`)
+	}
+	for i := 0; i < 2; i++ {
+		server(`{"method":"thread/goal/cleared","params":{"threadId":"` + rollID + `"}}`)
+		if b.e.tasks[rollID] != cur {
+			t.Fatal("overlapping reopens lost tracking")
+		}
+	}
+	server(`{"method":"thread/goal/cleared","params":{"threadId":"` + rollID + `"}}`)
+	if b.e.tasks[rollID] != nil {
+		t.Fatal("unexpected goal clear did not cancel")
+	}
+}
+
 func TestWireDynamicToolAndApproval(t *testing.T) {
 	for _, method := range []string{"item/tool/call", "item/permissions/requestApproval", "item/tool/requestUserInput", "future/interaction"} {
 		t.Run(method, func(t *testing.T) {

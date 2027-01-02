@@ -10,6 +10,24 @@ import (
 
 const handoffTurn action = "handoffTurn"
 
+// Only completed work in the current conversation unlocks the next handoff.
+// The generated input, reasoning, progress announcements and housekeeping
+// also produce item events, even when a new conversation immediately fails.
+func (item wireItem) showsProgress() bool {
+	if item.ID == "" {
+		return false
+	}
+	switch item.Type {
+	case "agentMessage":
+		return item.Phase != "commentary" && strings.TrimSpace(item.Text) != ""
+	case "commandExecution", "fileChange", "mcpToolCall", "dynamicToolCall", "collabAgentToolCall", "imageGeneration":
+		return item.Status == "completed"
+	case "webSearch", "imageView":
+		return true // these items have no status field
+	}
+	return false
+}
+
 // A new thread starts in the same local project, without copying its history,
 // tool results, images, provider errors, or previous response identifiers.
 type threadInfo struct {
@@ -104,8 +122,8 @@ func latestUserText(turns []indexedTurn) string {
 
 func (e *engine) scheduleHandoff(t *task, err *failure) {
 	reason := err.handoffReason()
-	if t.handedOff {
-		e.stop(t, "新对话仍受限（"+reason+"），已停止，避免重复创建会话")
+	if t.awaitingProgress {
+		e.stop(t, "新对话尚无工作进展就再次受限（"+reason+"），已停止，避免重复创建会话")
 		return
 	}
 	t.mode, t.phase, t.checkCompact = newThread, waiting, false
@@ -173,8 +191,8 @@ func (e *engine) shouldOpenThread() bool {
 }
 
 func (e *engine) openThread(t *task, source *threadInfo) {
-	if t.handedOff {
-		e.stop(t, "新对话再次超限，已停止，避免重复创建会话")
+	if t.awaitingProgress {
+		e.stop(t, "新对话尚无工作进展就再次超限，已停止，避免重复创建会话")
 		return
 	}
 	if source == nil || source.ID != t.id || !filepath.IsAbs(source.Cwd) ||
@@ -250,8 +268,10 @@ func (e *engine) threadOpened(t *task, ok bool, raw json.RawMessage) {
 	}
 	e.rememberPolicy(dst.ID, r.threadPolicy)
 	delete(e.tasks, t.id)
-	next := &task{id: dst.ID, epoch: t.epoch, mode: handoffTurn, phase: starting, handedOff: true,
-		due: time.Now().Add(45 * time.Second), userText: t.userText}
+	// Even an empty original request is authoritative. A history lookup on
+	// this successor would pick up our own generated handoff as user input.
+	next := &task{id: dst.ID, epoch: t.epoch, mode: handoffTurn, phase: starting, awaitingProgress: true,
+		due: time.Now().Add(45 * time.Second), userText: t.userText, hasInput: true}
 	e.tasks[dst.ID] = next
 	e.notice(t.id, "已开新对话，正在交接至 "+dst.ID[len(dst.ID)-8:])
 	e.dispatch(next, request{"turn/start", args})

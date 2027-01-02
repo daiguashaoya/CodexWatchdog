@@ -28,8 +28,9 @@ type threadGoal struct {
 }
 
 type wireItem struct {
-	Type, ID string
-	Content  json.RawMessage
+	Type, ID, Status, Phase, Text string
+	Content                       json.RawMessage
+	IsSteer                       bool
 }
 
 type params struct {
@@ -76,15 +77,40 @@ type task struct {
 	composerAt       int64
 	interruptedGoal  *threadGoal // turn-scoped block or confirmed automatic pause
 	autoPausePending bool        // pair Desktop's automatic request with its notification
+	goalActive       bool
+	resumeGoalSyncs  []time.Time // each successful resume has one short-lived goal snapshot
 	userText         string      // latest user text only, never written to the Watchdog log
 	hasInput         bool        // an attachment-only message must not replay an older request
-	handedOff        bool        // do not cascade into more threads on a failed handoff
+	awaitingProgress bool        // each successor must do work before another handoff
 	source           *threadInfo // while awaiting thread/start
 	compactOrigin    *task       // original failure until the compact RPC is acknowledged
 }
 
 func (t *task) pendingRecovery() bool {
 	return t.phase == waiting || t.phase == checking || t.phase == opening
+}
+
+func (t *task) expireResumeSyncs(now time.Time) {
+	for len(t.resumeGoalSyncs) > 0 && !now.Before(t.resumeGoalSyncs[0]) {
+		t.resumeGoalSyncs = t.resumeGoalSyncs[1:]
+	}
+}
+
+func (t *task) expectResumeSync() {
+	now := time.Now()
+	t.expireResumeSyncs(now)
+	t.resumeGoalSyncs = append(t.resumeGoalSyncs, now.Add(2*time.Second))
+}
+
+// A resumed conversation with no goal emits the same notification as a
+// deletion. Only consume snapshots for matching, still-live resume tickets.
+func (t *task) consumeEmptyGoalSync() bool {
+	t.expireResumeSyncs(time.Now())
+	if len(t.resumeGoalSyncs) == 0 {
+		return false
+	}
+	t.resumeGoalSyncs = t.resumeGoalSyncs[1:]
+	return !t.goalActive && t.interruptedGoal == nil && !t.autoPausePending && t.mode != resumeGoal
 }
 
 type completedTask struct {
@@ -174,6 +200,10 @@ func (e *engine) client(method, id, goalStatus, goalOrigin string) *task {
 		if t == nil {
 			return nil
 		}
+		t.resumeGoalSyncs = nil
+		if goalStatus == "active" {
+			t.goalActive = true
+		}
 		if goalOrigin == "automatic" && goalStatus == "paused" {
 			t.autoPausePending = true
 			e.recheckGoal(t)
@@ -234,6 +264,7 @@ func (e *engine) ack(t *task, ok bool, result json.RawMessage) {
 			e.stop(t, "目标未确认恢复，已停止自动续跑")
 			return
 		}
+		t.goalActive = true
 	case compact:
 		if len(result) == 0 || string(result) == "null" {
 			e.stop(t, "压缩请求未获确认")
@@ -340,9 +371,14 @@ func (e *engine) server(method string, p params, isRequest bool) {
 		if t.pendingRecovery() {
 			e.stop(t, "项目归属已变化，已取消待执行的恢复")
 		}
-	case "thread/closed", "thread/archived", "thread/deleted", "thread/reverted", "thread/goal/cleared":
+	case "thread/closed", "thread/archived", "thread/deleted", "thread/reverted":
 		e.stop(t, "")
+	case "thread/goal/cleared":
+		if p.TurnID != "" || !t.consumeEmptyGoalSync() {
+			e.stop(t, "")
+		}
 	case "thread/goal/updated":
+		t.resumeGoalSyncs = nil
 		if p.Goal.ThreadID == "" {
 			p.Goal.ThreadID = p.ThreadID
 		}
@@ -359,6 +395,7 @@ func (e *engine) server(method string, p params, isRequest bool) {
 		}
 		switch p.Goal.Status {
 		case "active":
+			t.goalActive = true
 			if t.interruptedGoal != nil || t.pendingRecovery() {
 				e.stop(t, "") // another client has already resumed the goal
 				return
@@ -392,6 +429,9 @@ func (e *engine) server(method string, p params, isRequest bool) {
 		if p.TurnID != t.turnID || t.phase != running {
 			return
 		}
+		if t.awaitingProgress && method == "item/completed" && t.mode != compact && p.Item.showsProgress() {
+			t.awaitingProgress = false
+		}
 		if p.Item.Type == "contextCompaction" && t.mode == compact {
 			if method == "item/started" {
 				t.item = p.Item.ID
@@ -401,7 +441,7 @@ func (e *engine) server(method string, p params, isRequest bool) {
 			}
 		} else if t.mode == compact && p.Item.Type == "userMessage" {
 			e.stop(t, "")
-		} else if method == "item/completed" && p.Item.Type == "userMessage" && t.mode != handoffTurn {
+		} else if method == "item/completed" && p.Item.Type == "userMessage" && (t.mode != handoffTurn || p.Item.IsSteer) {
 			t.userText = inputText(p.Item.Content)
 			t.hasInput = true
 		}
@@ -591,7 +631,8 @@ func (e *engine) checked(t *task, result checkResult) {
 		return
 	}
 	next := &task{id: t.id, mode: a, attempts: count, phase: starting, epoch: t.epoch,
-		composerAt: t.composerAt, userText: t.userText, hasInput: t.hasInput, handedOff: t.handedOff,
+		composerAt: t.composerAt, userText: t.userText, hasInput: t.hasInput,
+		goalActive: t.goalActive, awaitingProgress: t.awaitingProgress,
 		due: time.Now().Add(45 * time.Second)}
 	e.tasks[t.id] = next
 	args := map[string]any{"threadId": t.id}

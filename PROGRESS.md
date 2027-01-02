@@ -1,14 +1,13 @@
 # 开发进度
 
-- W9 已验收。W7、W8 的 250K 交接功能共 13 个文件已提交为 `b201103`，从 `55e83cb` 推送至 `origin/main`。推送后 `git ls-remote origin refs/heads/main`、本地 `HEAD` 和 `origin/main` 均为 `b2011030580878b876c27be243db075ba884d469`，工作区干净。此验收记录单独同步。
-- 发布前复跑 `go test -count=1 ./...`、`go vet ./...`、`git diff --cached --check`、`python -B -X utf8 tests/new_thread.py` 和 `python -B -X utf8 tests/project_handoff.py` 均通过。默认退避为 5.05、5.08、10.06 秒。按 `Build.cmd` 参数重建的 `.tools/watchdog-250k-publish.exe` 与根目录 EXE 的 SHA-256 一致。
-- W7 回归测试已复现。`go test -count=1 -run 'Test(RecoveryClassification|ContextLimitInDetails|Context250KHandoff|CompactionRPCRefusal)$' .` 在原版把真实错误判为 `retry`，带窗口超限标记时判为 `compact`。`python -B -X utf8 tests/project_handoff.py` 在隔离项目中观察到原版向旧会话发出第二次请求。
-- `classifier.go` 识别真实 HTTP 400 `invalid_request_error` 中的 250K 提示首句。`engine.go` 和 `handoff.go` 复用 `newThread`，通知区分两种直接交接原因。项目匹配、最近请求和原链接、权限、取消及防循环规则沿用原逻辑。详见 `README.md` 和 `DECISIONS.md`。
+- 当前在 `main`，基线 `acfaf0c`。W10 至 W12 已验证，下一步为 W13 提交推送和核对远端。隔离目录和回环上游均使用 `tests/` 原有框架。
+- 旧版 Go 回归测试和 `tests/chained_handoff.py` 复现跟踪丢失。仅修复重新打开的候选版可以恢复 503，随后在第二次超限时停止。`bridge.go`、`engine.go` 现在配对 `thread/resume` 应答和一次无目标同步。`handoff.go`、`engine.go` 改为每个接手对话分别判断进展。
+- `python -B -X utf8 tests/chained_handoff.py` 在根目录发布版通过。普通会话重新打开两次后恢复 503，交接会话重新打开后继续工作。连续创建三个接手会话，最后一个立即超限后停止，四个会话请求数分别为 1、2、2、1。核对了项目、权限、模型、最近请求和上一会话链接。
+- 并发打开与中途补充输入的新增测试先复现了通知遗漏和输入丢失，修复后与其余关键回归一起连续跑了 5 次，全部通过。每个成功的重新打开请求只匹配 2 秒内的一次无目标同步；用户主动清除、暂停和中止仍取消恢复。
 
 ## 验证与启用
 
-- 本机先运行 `. .\.tools\newthread-env.ps1`，使用仓库内 Go 1.25 和 Desktop 自带 CLI。`gofmt -l` 无输出，`go test -count=1 ./...`、`go vet ./...`、`git diff --check` 通过。首次捕获格式检查输出时沙箱拒绝本地管道，获准在沙箱外重跑后通过。
-- 使用真实 App Server 和本地模拟上游，`python -B -X utf8 tests/new_thread.py .tools/watchdog-250k-final.exe` 全部通过。首次 250K 交接耗时 0.44 秒，503 后遇到 250K 耗时 0.45 秒，新会话再次受限时只创建一次。默认退避实测 5.03、5.08、10.03 秒。
-- `python -B -X utf8 tests/e2e.py .tools/watchdog-250k-final.exe` 的 17 个隔离会话均通过。`python -B -X utf8 tests/project_handoff.py` 在候选版和根目录版均通过两个项目的五个场景，包括有项目 ID 和缺少 ID 的 250K 交接。未对实际对话或第三方上游发起测试请求。
-- 按 `Build.cmd` 的编译参数构建，根目录 `CodexWatchdog.exe` 与 `.tools/watchdog-250k-final.exe` 的 SHA-256 均为 `1A00E3BE45A8FD0E97F8DED042CD89B73C50AC287D8D90E0B38A77BA1FFE30C9`。旧版备份 `CodexWatchdog.old-before-250k-55e83cb.exe` 已核对原哈希。
-- 没有待修复的测试失败。为保留在跑任务，未重启用户进程。启用新版时完全退出 Desktop 与旧托盘，再双击 `Start.cmd`。新版仅处理启动后监测到的失败。
+- 使用仓库内 Go 1.25.0 和 Desktop 自带 CLI。修改的 Go 文件 `gofmt -l` 无输出，`go test -count=1 ./...`、`go vet ./...`、`git diff --cached --check` 通过。
+- `python -B -X utf8 tests/<脚本>.py` 已通过 `e2e`（17 个会话）、`production`、`goal_history`、`stale_history`、`goal_resume`、`backoff`、`autocompact`、`new_thread`、`project_handoff` 和 `chained_handoff`。默认退避实测 5.09、5.05、10.11 秒，长等待两次分别为 60.062、60.047 秒。测试使用真实 App Server 和本地模拟上游，未向真实对话发送请求。
+- 按 `Build.cmd` 的参数独立重建，根目录 `CodexWatchdog.exe`、`.tools/watchdog-chain-final.exe` 与 `.tools/watchdog-chain-verify.exe` 的 SHA-256 均为 `28A45E3010B69B58D0A9CE3F8FB837BADF2177B3E9038BC137AB62DFA3F34594`。原版在本机备份为 `CodexWatchdog.old-before-chain-acfaf0c.exe`，已核对原哈希。
+- 未重启用户进程。启用新版时完全退出 Desktop 和旧托盘，再双击 `Start.cmd`。新版仅处理启动后监测到的失败。
