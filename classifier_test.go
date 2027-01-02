@@ -15,6 +15,7 @@ func TestRecoveryClassification(t *testing.T) {
 		{"", `{"responseStreamDisconnected":{"httpStatusCode":null}}`, retry},
 		{"HTTP 503", "", retry},
 		{"此模型不支持 previous_response_id，请每次发送完整对话历史（store=false）。previous_response_id is not supported for this model; please send the full conversation history.", `"badRequest"`, retry},
+		{`{"error":{"code":"upstream_request_scoped","message":"previous_response_id is not available for this user","type":"invalid_request_error"},"status":400,"type":"error"}`, `"other"`, retry},
 		{"HTTP 400: Invalid request: unsupported input parameter", `"badRequest"`, retry},
 		{"unknown upstream error", "", retry},
 		{"The maximum number of turns is 1000", "", retry},

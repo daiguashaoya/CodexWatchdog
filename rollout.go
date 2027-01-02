@@ -308,11 +308,13 @@ func rolloutMatchesStatus(buf []byte, truncated bool, threadID, turnID string, c
 		case "item_completed":
 			if p.Item.Type == "ContextCompaction" && p.TurnID == turnID && p.ThreadID == threadID {
 				proof = true
-			} else if p.Item.Type == "UserMessage" && (proof || p.TurnID != turnID) {
+			} else if p.Item.Type == "UserMessage" && ((compacted && proof) || p.TurnID != turnID) {
 				return false
 			}
 		case "user_message":
-			if proof || (p.TurnID != "" && p.TurnID != turnID) {
+			// Automatic compaction can precede this turn's original input.
+			// Only a dedicated Watchdog compaction must have no later input.
+			if (compacted && proof) || (p.TurnID != "" && p.TurnID != turnID) {
 				return false
 			}
 		case "task_complete":

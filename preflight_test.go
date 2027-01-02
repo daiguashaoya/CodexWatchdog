@@ -67,6 +67,10 @@ func TestPreflightStaleIndex(t *testing.T) {
 		allow                    bool
 	}{
 		{"older index", rows, "systemError", "", true},
+		{"automatic compaction before original input", start + rollProof +
+			`{"type":"event_msg","payload":{"type":"item_completed","thread_id":"` + rollID +
+			`","turn_id":"` + rollTurn + `","item":{"type":"UserMessage","id":"u"}}}` + "\n" + failed,
+			"systemError", "", true},
 		{"running", rows, "active", "", false},
 		{"idle", rows, "idle", "", false},
 		{"child", rows, "systemError", `,"parentThreadId":"parent"`, false},

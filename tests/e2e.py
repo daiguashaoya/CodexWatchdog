@@ -102,17 +102,22 @@ class Provider(http.server.BaseHTTPRequestHandler):
             case.received.set()
         if mode == "hold":
             case.release.wait(35)
-        if mode in ("503", "429", "100", "401", "prev_id", "ctx_limit"):
+        if mode in ("503", "429", "100", "401", "prev_id", "prev_unavailable", "ctx_limit"):
             message = {"503": "Upstream request failed",
                        "429": "Too many requests. Try again later.",
                        "100": "Maximum of 100 turns exceeded. Please compact and try again.",
                        "401": "Invalid API key: unauthorized",
                        "prev_id": "previous_response_id is not supported for this model; please send the full conversation history.",
+                       "prev_unavailable": "previous_response_id is not available for this user",
                        "ctx_limit": "context_length_exceeded: Your input exceeds the context window of this model."}[mode]
             fault = {"503": "server_error", "429": "rate_limit_error",
                      "401": "authentication_error"}.get(mode, "invalid_request_error")
             code = {"503": 503, "429": 429, "401": 401}.get(mode, 400)
-            self.reply(code, encode({"error": {"message": message, "type": fault}}))
+            payload = {"error": {"message": message, "type": fault}}
+            if mode == "prev_unavailable":
+                payload["error"]["code"] = "upstream_request_scoped"
+                payload.update(status=400, type="error")
+            self.reply(code, encode(payload))
             return
         rid = "resp_" + uuid.uuid4().hex
         mid = "msg_" + uuid.uuid4().hex
@@ -131,7 +136,8 @@ class Provider(http.server.BaseHTTPRequestHandler):
             {"type": "response.output_text.delta", "item_id": mid, "output_index": 0, "content_index": 0, "delta": answer},
             {"type": "response.output_item.done", "output_index": 0, "item": item},
             {"type": "response.completed", "response": {"id": rid, "status": "completed", "output": [item],
-             "usage": {"input_tokens": 54, "output_tokens": 6, "total_tokens": 60}}},
+             "usage": {"input_tokens": 100000 if mode == "inflate" else 54,
+                       "output_tokens": 6, "total_tokens": 100006 if mode == "inflate" else 60}}},
         ]
         if mode == "stream":
             events = events[:1]  # End the event stream without response.completed.

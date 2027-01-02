@@ -81,6 +81,7 @@ python -B -X utf8 tests\goal_history.py
 python -B -X utf8 tests\stale_history.py
 python -B -X utf8 tests\goal_resume.py
 python -B -X utf8 tests\backoff.py
+python -B -X utf8 tests\autocompact.py
 ```
 
 第一组使用缩短的等待时间覆盖 17 个隔离会话，并检查静默续跑时的消息事件和上下文。第二组使用正式的 5 秒间隔，模拟托盘心跳，验证连续 5 次失败后恢复成功，并核对持久化历史中只有最初的用户消息。第三组在旧目标暂停或阻塞后新建手动任务，验证 503、断流、100 轮上限、持续失败和等待期间主动暂停，并检查原有目标保持不变。第四组仅缩短临时测试会话中的填充内容，复现分页索引滞后，验证 429 后续跑、压缩后续跑和手动接管。该组需要能复现索引滞后的 App Server。
@@ -88,6 +89,8 @@ python -B -X utf8 tests\backoff.py
 第五组验证目标在阻塞、断流后自动暂停、压缩后恢复的场景中能继续执行后续轮次，并检查手动暂停、鉴权失败时不会重新激活目标。
 
 第六组使用正式计时，实测 5、10、30、60 秒各两次以及等待中双向切换策略，约需 3 分 40 秒。
+
+第七组通过模拟上游报告的 token 用量触发 App Server 自动压缩，验证同一轮原始用户消息记录在压缩之后时，`previous_response_id is not available for this user` 和最终 `TASK_STATUS: INCOMPLETE` 均能按正式的 5 秒间隔静默续跑，并核对续跑没有增加用户消息。
 
 在中文或英文 Windows 11 交互桌面上，可用 PowerShell 7 运行以下托盘测试。测试会短暂移动鼠标，右击独立测试图标，切换并核对两种重试策略，再连续两次点击测试窗口空白处关闭菜单，最后还原鼠标位置。测试时请保持任务栏可见并避免移动鼠标。
 

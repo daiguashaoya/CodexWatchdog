@@ -134,6 +134,34 @@ func TestRolloutVerification(t *testing.T) {
 	}
 }
 
+func TestRolloutAutomaticCompaction(t *testing.T) {
+	userItem := `{"type":"event_msg","payload":{"type":"item_completed","thread_id":"` + rollID +
+		`","turn_id":"` + rollTurn + `","item":{"type":"UserMessage","id":"u"}}}` + "\n"
+	userEvent := `{"type":"event_msg","payload":{"type":"user_message","turn_id":"` + rollTurn + `"}}` + "\n"
+	for _, tc := range []struct {
+		name, rows      string
+		compacted, want bool
+	}{
+		{"failure after automatic compaction", rollStart + rollProof + userItem + rollFailed, false, true},
+		{"legacy user event after automatic compaction", rollStart + rollProof + userEvent + rollFailed, false, true},
+		{"foreign user turn", rollStart + rollProof + strings.Replace(userItem, rollTurn, rollID, 1) + rollFailed, false, false},
+		{"new turn after automatic compaction", rollStart + rollProof + userItem + rollFailed + rollStart, false, false},
+		{"user after failure", rollStart + rollProof + userItem + rollFailed + userItem, false, false},
+		{"watchdog compaction with user input", rollStart + rollProof + userItem + rollComplete, true, false},
+		{"watchdog compaction with legacy user input", rollStart + rollProof + userEvent + rollComplete, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := rolloutMatches([]byte(tc.rows), false, rollID, rollTurn, tc.compacted, nil, nil); got != tc.want {
+				t.Fatalf("rolloutMatches returned %t, want %t", got, tc.want)
+			}
+		})
+	}
+	if !rolloutMatchesStatus([]byte(rollStart+rollProof+userItem+rollIncomplete), false,
+		rollID, rollTurn, false, taskStatusIncomplete, nil, nil) {
+		t.Fatal("automatic compaction suppressed a later final INCOMPLETE reply")
+	}
+}
+
 func TestRolloutObserverIncomplete(t *testing.T) {
 	root := t.TempDir()
 	dir := filepath.Join(root, "sessions", "2026", "12", "13")
